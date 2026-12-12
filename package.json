@@ -2,6 +2,8 @@
   "name": "zenmark",
   "private": true,
   "version": "1.0.0",
+  "description": "墨简 Markdown — 极简双端文档编辑器",
+  "author": "ZenMark",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",

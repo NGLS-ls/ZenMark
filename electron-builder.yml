@@ -40,7 +40,7 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  menuCategory: true
+  menuCategory: "墨简 Markdown"
   shortcutName: 墨简 Markdown
   uninstallDisplayName: 墨简 Markdown
   runAfterFinish: true
