@@ -60,7 +60,7 @@ jobs:
       - name: Build web assets
         run: npm run build
       - name: Package Windows NSIS Installer EXE (with .md association & Uninstaller)
-        run: npx --yes electron-builder@26.18.0 --win nsis --config electron-builder.yml
+        run: npx --yes electron-builder@26.18.0 --win nsis --publish never --config electron-builder.yml
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |

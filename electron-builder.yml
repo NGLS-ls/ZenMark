@@ -2,6 +2,7 @@ appId: com.mojian.markdown
 productName: MoJian-Markdown
 electronVersion: "35.7.5"
 npmRebuild: false
+publish: null
 directories:
   output: release
 files:
