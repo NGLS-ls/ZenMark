@@ -1,14 +1,18 @@
 appId: com.mojian.markdown
 productName: MoJian-Markdown
+electronVersion: "35.7.5"
+npmRebuild: false
 directories:
   output: release
 files:
   - dist/**/*
   - electron/**/*
   - package.json
+  - "!node_modules/**/*"
 extraMetadata:
   main: electron/main.cjs
 win:
+  icon: public/pwa-512x512.png
   target:
     - target: portable
       arch:

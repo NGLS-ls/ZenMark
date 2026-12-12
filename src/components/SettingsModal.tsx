@@ -2,22 +2,18 @@ import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { User } from 'firebase/auth';
 import {
-  Check,
+  ArrowUpCircle,
   Cloud,
-  Copy,
   Download,
   FileText,
-  GitPullRequest,
   Keyboard,
   LogIn,
   LogOut,
-  Monitor,
   Palette,
   Printer,
   Puzzle,
   RefreshCw,
   RotateCcw,
-  Smartphone,
   Sun,
   Moon,
   X,
@@ -37,10 +33,11 @@ import {
   formatKeyboardEvent,
 } from '../utils/shortcuts';
 import type { CustomPluginManifest, MoJianPlugin } from '../plugins/pluginApi';
-import { usePWAInstall } from '../hooks/usePWAInstall';
+import type { AppUpdaterController } from '../hooks/useAppUpdater';
 import { PluginManagerPanel } from './PluginManagerPanel';
+import { UpdateCheckSection } from './UpdateCheckSection';
 
-export type SettingsTab = 'theme' | 'shortcuts' | 'plugins' | 'sync' | 'packaging';
+export type SettingsTab = 'theme' | 'shortcuts' | 'plugins' | 'sync' | 'update';
 
 interface SettingsModalProps {
   open: boolean;
@@ -53,6 +50,7 @@ interface SettingsModalProps {
   enabledPluginIds: string[];
   customManifests: CustomPluginManifest[];
   pluginThemes: ThemePreset[];
+  updater: AppUpdaterController;
   onTogglePlugin: (pluginId: string, enabled: boolean) => void;
   onInstallCustomPlugin: (jsonText: string) => { ok: boolean; error?: string };
   onRemoveCustomPlugin: (pluginId: string) => void;
@@ -66,12 +64,6 @@ interface SettingsModalProps {
   onPrintPdf: () => void;
 }
 
-const BUILD_COMMANDS = {
-  windowsExe: `npm ci\nnpm run build\nnpx --yes electron-builder --win portable --config electron-builder.yml`,
-  androidApk: `npm ci\nnpm run build\nnpm install --no-save @capacitor/core @capacitor/cli @capacitor/android\nnpx cap add android && npx cap sync android\ncd android && ./gradlew assembleDebug`,
-  releaseTag: `git tag v1.0.0\ngit push origin v1.0.0`,
-};
-
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab,
@@ -83,6 +75,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   enabledPluginIds,
   customManifests,
   pluginThemes,
+  updater,
   onTogglePlugin,
   onInstallCustomPlugin,
   onRemoveCustomPlugin,
@@ -98,10 +91,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [recordingAction, setRecordingAction] = useState<ShortcutActionId | null>(null);
   const [conflictWarning, setConflictWarning] = useState<string>('');
-  const [copiedCmd, setCopiedCmd] = useState<string>('');
-  const [showIOSGuide, setShowIOSGuide] = useState(false);
-
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   useEffect(() => {
     if (open) {
@@ -148,21 +137,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
-  const copyCommand = async (key: string, text: string) => {
-    if (!navigator.clipboard) return;
-    await navigator.clipboard.writeText(text);
-    setCopiedCmd(key);
-    window.setTimeout(() => setCopiedCmd(''), 1600);
-  };
-
   const combinedThemes = [...THEME_PRESETS, ...pluginThemes];
 
-  const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
+  const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode; badge?: boolean }> = [
     { id: 'theme', label: '外观与主题', icon: <Palette className="w-4 h-4" /> },
     { id: 'plugins', label: '插件管理', icon: <Puzzle className="w-4 h-4" /> },
     { id: 'shortcuts', label: '快捷键设置', icon: <Keyboard className="w-4 h-4" /> },
     { id: 'sync', label: '云端同步', icon: <Cloud className="w-4 h-4" /> },
-    { id: 'packaging', label: '打包与 CI/CD', icon: <Smartphone className="w-4 h-4" /> },
+    {
+      id: 'update',
+      label: '导出与更新',
+      icon: <ArrowUpCircle className="w-4 h-4" />,
+      badge: Boolean(updater.updateInfo?.has_update),
+    },
   ];
 
   return (
@@ -195,7 +182,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           style={{ borderBottom: '1px solid var(--md-border)' }}
         >
           <h2 id="settings-modal-title" className="text-base font-semibold">
-            工作区设置、插件管理与双端交付
+            工作区设置、插件管理与版本更新
           </h2>
           <button
             type="button"
@@ -235,7 +222,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                 >
                   {t.icon}
-                  {t.label}
+                  <span className="flex-1">{t.label}</span>
+                  {t.badge && (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--md-accent)' }}
+                      aria-label="发现新版本"
+                    />
+                  )}
                 </button>
               );
             })}
@@ -667,7 +661,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </section>
             )}
 
-            {activeTab === 'packaging' && (
+            {activeTab === 'update' && (
               <section className="space-y-5">
                 <div className="space-y-2.5">
                   <h3 className="text-sm font-semibold">导出当前文档</h3>
@@ -711,166 +705,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* GitHub CI/CD Automation */}
-                <div
-                  className="p-4 rounded-xl space-y-2.5"
-                  style={{
-                    backgroundColor: 'var(--md-surface)',
-                    border: '1px solid var(--md-border)',
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold">
-                      <GitPullRequest className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />
-                      GitHub Actions CI/CD 自动化流水线（已就绪）
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void copyCommand('tag', BUILD_COMMANDS.releaseTag)}
-                      className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
-                      style={{ color: 'var(--md-muted)' }}
-                    >
-                      {copiedCmd === 'tag' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedCmd === 'tag' ? '已复制' : '复制发版命令'}
-                    </button>
-                  </div>
-                  <p className="text-[11px] leading-relaxed" style={{ color: 'var(--md-muted)' }}>
-                    仓库已内置两套流水线：<code className="font-mono">.github/workflows/ci.yml</code>（每次 Push/PR 自动执行 TypeScript 检查、单元测试、Firestore 规则安全审计与 Web 构建）及{' '}
-                    <code className="font-mono">.github/workflows/release-dual-platform.yml</code>（推送 <code className="font-mono">v*</code> 标签自动并行编译 Windows 便携 <code className="font-mono">.exe</code> 与 Android <code className="font-mono">.apk</code>、生成 SHA-256 校验并发布 GitHub Release）。
-                  </p>
-                  <pre
-                    className="p-2.5 rounded-lg text-[11px] font-mono overflow-x-auto leading-relaxed"
-                    style={{
-                      backgroundColor: 'var(--md-bg)',
-                      border: '1px solid var(--md-border)',
-                    }}
-                  >
-                    {BUILD_COMMANDS.releaseTag}
-                  </pre>
-                </div>
-
-                {/* PWA Install */}
-                <div
-                  className="p-4 rounded-xl space-y-2"
-                  style={{
-                    backgroundColor: 'var(--md-surface)',
-                    border: '1px solid var(--md-border)',
-                  }}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h4 className="text-xs font-semibold">即时安装为独立应用（PWA）</h4>
-                      <p className="text-[11px] mt-0.5" style={{ color: 'var(--md-muted)' }}>
-                        支持在 Android Chrome 与 Windows Edge/Chrome 一键安装离线独立运行。
-                      </p>
-                    </div>
-                    {isInstalled ? (
-                      <span className="text-xs font-medium" style={{ color: 'var(--md-accent)' }}>
-                        当前已以独立应用运行
-                      </span>
-                    ) : isInstallable ? (
-                      <button
-                        type="button"
-                        onClick={() => void install()}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg text-white cursor-pointer whitespace-nowrap"
-                        style={{ backgroundColor: 'var(--md-accent)' }}
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        立即安装到本设备
-                      </button>
-                    ) : isIOS ? (
-                      <button
-                        type="button"
-                        onClick={() => setShowIOSGuide((v) => !v)}
-                        className="px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer"
-                        style={{
-                          backgroundColor: 'var(--md-bg)',
-                          border: '1px solid var(--md-border)',
-                        }}
-                      >
-                        查看安装指引
-                      </button>
-                    ) : (
-                      <span className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
-                        可在浏览器地址栏点击「安装应用」
-                      </span>
-                    )}
-                  </div>
-                  {showIOSGuide && (
-                    <p className="text-xs pt-1" style={{ color: 'var(--md-muted)' }}>
-                      在 Safari 点击「分享」并选择「添加到主屏幕」。
-                    </p>
-                  )}
-                </div>
-
-                {/* Local Build Commands */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                  <div
-                    className="p-4 rounded-xl space-y-2"
-                    style={{
-                      backgroundColor: 'var(--md-surface)',
-                      border: '1px solid var(--md-border)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-xs font-semibold">
-                        <Monitor className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />
-                        Windows 便携 EXE 本地构建
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void copyCommand('win', BUILD_COMMANDS.windowsExe)}
-                        className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
-                        style={{ color: 'var(--md-muted)' }}
-                      >
-                        {copiedCmd === 'win' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copiedCmd === 'win' ? '已复制' : '复制'}
-                      </button>
-                    </div>
-                    <pre
-                      className="p-2.5 rounded-lg text-[11px] font-mono overflow-x-auto leading-relaxed"
-                      style={{
-                        backgroundColor: 'var(--md-bg)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      {BUILD_COMMANDS.windowsExe}
-                    </pre>
-                  </div>
-
-                  <div
-                    className="p-4 rounded-xl space-y-2"
-                    style={{
-                      backgroundColor: 'var(--md-surface)',
-                      border: '1px solid var(--md-border)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-xs font-semibold">
-                        <Smartphone className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />
-                        Android APK 本地构建
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void copyCommand('apk', BUILD_COMMANDS.androidApk)}
-                        className="inline-flex items-center gap-1 text-[11px] cursor-pointer"
-                        style={{ color: 'var(--md-muted)' }}
-                      >
-                        {copiedCmd === 'apk' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copiedCmd === 'apk' ? '已复制' : '复制'}
-                      </button>
-                    </div>
-                    <pre
-                      className="p-2.5 rounded-lg text-[11px] font-mono overflow-x-auto leading-relaxed"
-                      style={{
-                        backgroundColor: 'var(--md-bg)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      {BUILD_COMMANDS.androidApk}
-                    </pre>
-                  </div>
-                </div>
+                {/* GitHub Releases Online Update Check Area */}
+                <UpdateCheckSection updater={updater} />
               </section>
             )}
           </div>

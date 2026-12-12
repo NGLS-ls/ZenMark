@@ -3,6 +3,7 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   ArrowLeft,
+  ArrowUpCircle,
   Cloud,
   CloudOff,
   Download,
@@ -55,7 +56,8 @@ import {
 } from './services/cloudSync';
 import { PluginRegistry, compileCustomManifest } from './plugins/pluginManager';
 import type { CustomPluginManifest, PluginCommandContext } from './plugins/pluginApi';
-import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import { useOnlineStatus } from './hooks/usePWAInstall';
+import { useAppUpdater } from './hooks/useAppUpdater';
 import { useIsMobile } from './hooks/useIsMobile';
 import { Sidebar } from './components/Sidebar';
 import { FormatToolbar } from './components/FormatToolbar';
@@ -196,7 +198,6 @@ export default function App() {
   const [syncMessage, setSyncMessage] = useState<string>('本地已保存');
 
   const isOnline = useOnlineStatus();
-  const { isInstallable, isInstalled, install } = usePWAInstall();
 
   const liveEditorRef = useRef<LiveEditorHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -236,6 +237,8 @@ export default function App() {
       setToastMsg((curr) => (curr === msg ? '' : curr));
     }, 2200);
   }, []);
+
+  const updater = useAppUpdater(showToast);
 
   // Apply theme CSS variables & html.dark class
   const resolvedTheme = useMemo(
@@ -985,6 +988,7 @@ export default function App() {
                       enabledPluginIds={enabledPluginIds}
                       customManifests={customManifests}
                       pluginThemes={pluginThemes}
+                      updater={updater}
                       onTogglePlugin={handleTogglePlugin}
                       onInstallCustomPlugin={handleInstallCustomPlugin}
                       onRemoveCustomPlugin={handleRemoveCustomPlugin}
@@ -1146,19 +1150,21 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {isInstallable && !isInstalled && (
+                {updater.updateInfo?.has_update && updater.updateInfo.latest_version && (
                   <button
                     type="button"
-                    onClick={() => void install()}
-                    className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={() => openSettingsAt('update')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     style={{
                       backgroundColor: 'var(--md-bg)',
-                      border: '1px solid var(--md-border)',
+                      border: '1px solid var(--md-accent)',
                       color: 'var(--md-accent)',
                     }}
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    安装应用
+                    <ArrowUpCircle className="w-3.5 h-3.5" />
+                    {updater.updating && updater.progress
+                      ? `升级中 ${updater.progress.percent}%`
+                      : `升级到 v${updater.updateInfo.latest_version}`}
                   </button>
                 )}
 
@@ -1224,11 +1230,11 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => openSettingsAt('packaging')}
+                  onClick={() => openSettingsAt('update')}
                   className="px-3 py-1.5 text-xs font-medium rounded-lg text-white whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
                   style={{ backgroundColor: 'var(--md-accent)' }}
                 >
-                  导出 / 打包
+                  导出 / 更新
                 </button>
               </div>
             </header>
@@ -1411,6 +1417,7 @@ export default function App() {
             enabledPluginIds={enabledPluginIds}
             customManifests={customManifests}
             pluginThemes={pluginThemes}
+            updater={updater}
             onTogglePlugin={handleTogglePlugin}
             onInstallCustomPlugin={handleInstallCustomPlugin}
             onRemoveCustomPlugin={handleRemoveCustomPlugin}

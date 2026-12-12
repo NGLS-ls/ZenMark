@@ -1,6 +1,13 @@
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const {
+  getUpdaterSettings,
+  saveUpdaterSettings,
+  checkAppUpdate,
+  downloadAndApplyUpdate,
+  openExternalUrl,
+} = require('./updater.cjs');
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -44,6 +51,44 @@ ipcMain.handle('dialog:saveMarkdown', async (_event, { defaultName, content }) =
   if (result.canceled || !result.filePath) return false;
   fs.writeFileSync(result.filePath, content, 'utf8');
   return true;
+});
+
+// ==================== GitHub Portable Updater IPC ====================
+
+ipcMain.handle('updater:getSettings', async () => {
+  return getUpdaterSettings();
+});
+
+ipcMain.handle('updater:saveSettings', async (_event, payload) => {
+  return saveUpdaterSettings(payload);
+});
+
+ipcMain.handle('updater:check', async () => {
+  return checkAppUpdate();
+});
+
+ipcMain.handle('updater:downloadAndApply', async () => {
+  const broadcastProgress = (payload) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('updater:progress', payload);
+      }
+    }
+  };
+
+  const cleanupBeforeExit = () => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+    }
+  };
+
+  return downloadAndApplyUpdate(broadcastProgress, cleanupBeforeExit);
+});
+
+ipcMain.handle('updater:openExternalUrl', async (_event, rawUrl) => {
+  return openExternalUrl(rawUrl);
 });
 
 app.whenReady().then(() => {

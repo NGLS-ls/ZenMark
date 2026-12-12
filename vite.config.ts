@@ -5,8 +5,18 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const rootDir = import.meta.dirname;
+const pkg = JSON.parse(fs.readFileSync(path.resolve(rootDir, 'package.json'), 'utf8')) as {
+  version?: string;
+};
+
 export default defineConfig(() => {
   return {
+    base: './',
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version || '1.0.0'),
+      __DEFAULT_GITHUB_REPO__: JSON.stringify('NGLS-ls/ZenMark'),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -14,30 +24,30 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
-          id: '/',
+          id: './',
           name: '墨简 Markdown — 极简双端文档编辑器',
           short_name: '墨简MD',
-          description: '极简双端（Windows / Android）通用 Markdown 文档处理器，支持实时预览、图表绘制与云端同步。',
+          description: '极简双端（Windows / Android）通用 Markdown 文档处理器，支持实时预览、图表绘制、云端同步与在线更新。',
           theme_color: '#fafafa',
           background_color: '#fafafa',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          start_url: './',
+          scope: './',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: 'pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: 'pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: 'pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -83,7 +93,7 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
-      // Copies src/assets into dist/ so root-relative URLs still resolve in production builds.
+      // Copies src/assets into dist/ so relative asset URLs still resolve in production builds.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -91,8 +101,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
@@ -102,7 +112,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
       },
     },
     server: {

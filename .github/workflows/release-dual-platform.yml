@@ -2,14 +2,16 @@ name: CD — Release Android APK & Windows Portable EXE
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag label (e.g. v1.0.0)'
+        description: 'Release version tag label (e.g. v1.0.0)'
         required: false
-        default: 'v1.0.0-preview'
+        default: ''
 
 permissions:
   contents: write
@@ -22,11 +24,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run lint
-      - run: npx tsx --test src/**/*.test.ts firestore.rules.test.ts
+      - run: npm test
       - run: npx eslint firestore.rules
 
   build-windows-portable-exe:
@@ -37,21 +39,37 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Sync version from Git tag or dispatch input
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { '' }
+          if ($tag -match '^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+            $ver = $Matches[1]
+            Write-Host "Syncing package.json version to $ver from $tag"
+            $pkg = Get-Content -Raw -Path "package.json" | ConvertFrom-Json
+            $pkg.version = $ver
+            $json = ($pkg | ConvertTo-Json -Depth 10) + "`n"
+            [System.IO.File]::WriteAllText((Resolve-Path "package.json"), $json, (New-Object System.Text.UTF8Encoding($false)))
+          }
       - name: Build web assets
         run: npm run build
       - name: Package Windows Portable EXE (No-Install)
-        run: npx --yes electron-builder --win portable --config electron-builder.yml
+        run: npx --yes electron-builder@26.18.0 --win portable --config electron-builder.yml
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
-          Get-ChildItem release\*.exe | ForEach-Object {
+          $lines = Get-ChildItem release\*.exe | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)" | Out-File -Append -Encoding utf8 release\SHA256SUMS-win.txt
+            "$hash  $($_.Name)"
           }
+          $outPath = Join-Path (Resolve-Path "release") "SHA256SUMS-win.txt"
+          [System.IO.File]::WriteAllText($outPath, (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
       - name: Upload Windows Portable EXE artifact
         uses: actions/upload-artifact@v4
         with:
@@ -68,22 +86,47 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-      - name: Install dependencies & build web bundle
+      - name: Install dependencies
+        run: npm ci
+      - name: Sync version from Git tag or dispatch input
+        id: sync_ver
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          npm ci
-          npm run build
+          TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if [[ "${TAG}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+            CODE=$(( ${BASH_REMATCH[1]} * 10000 + ${BASH_REMATCH[2]} * 100 + ${BASH_REMATCH[3]} ))
+            echo "Syncing package.json version to ${VER} (versionCode=${CODE})"
+            node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version='${VER}'; fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
+            echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+            echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(node -p "require('./package.json').version")
+            echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+            echo "version_code=10000" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build web bundle
+        run: npm run build
       - name: Sync Capacitor Android project
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android
+          sed -i -E "s/versionCode [0-9]+/versionCode ${{ steps.sync_ver.outputs.version_code }}/" android/app/build.gradle
+          sed -i -E "s/versionName \"[^\"]+\"/versionName \"${{ steps.sync_ver.outputs.version_name }}\"/" android/app/build.gradle
           npx cap sync android
       - name: Build signed Release APK or Debug APK
         env:
@@ -101,10 +144,10 @@ jobs:
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
-            cp app/build/outputs/apk/release/*.apk ../release-apk/MoJian-Markdown-Android-Release.apk
+            cp app/build/outputs/apk/release/*.apk "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Release.apk"
           else
             ./gradlew assembleDebug
-            cp app/build/outputs/apk/debug/*.apk ../release-apk/MoJian-Markdown-Android-Debug.apk
+            cp app/build/outputs/apk/debug/*.apk "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Debug.apk"
           fi
           cd ../release-apk
           sha256sum *.apk > SHA256SUMS-android.txt
@@ -130,7 +173,7 @@ jobs:
         run: |
           mkdir -p dist-release
           find artifacts -type f \( -name "*.exe" -o -name "*.apk" \) -exec cp {} dist-release/ \;
-          cat artifacts/*/SHA256SUMS-*.txt > dist-release/SHA256SUMS.txt
+          cat artifacts/*/SHA256SUMS-*.txt | tr -d '\r' > dist-release/SHA256SUMS.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

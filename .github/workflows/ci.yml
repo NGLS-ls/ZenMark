@@ -18,10 +18,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -30,8 +30,8 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Run unit tests (Markdown Engine, Plugins, Diagram Canvas, Rules)
-        run: npx tsx --test src/**/*.test.ts firestore.rules.test.ts
+      - name: Run unit tests (Markdown Engine, Plugins, Diagram Canvas, Updater, Rules)
+        run: npm test
 
       - name: Audit Firestore security rules with ESLint
         run: npx eslint firestore.rules

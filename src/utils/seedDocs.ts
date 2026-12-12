@@ -65,13 +65,13 @@ $$
 
 ## 5. 结构化表格
 
-| 平台形态 | 打包方式 | 核心特性 | 交付产物 |
+| 平台形态 | 运行形态 | 核心特性 | 说明 |
 | :--- | :--- | :--- | :--- |
-| Windows 桌面端 | Electron Portable | 免安装即开即用、原生快捷键 | \`.exe\` 便携可执行文件 |
-| Android 移动端 | Capacitor Android | 拇指区底部导航、触控工具栏 | \`.apk\` 安装包 |
-| 跨端 Web / PWA | Vite PWA | 离线缓存、浏览器一键安装 | 全平台通用 |
+| Windows 桌面端 | 免安装便携版 | 即开即用、原生快捷键、在线自动更新 | 支持校验与回滚 |
+| Android 移动端 | 移动客户端 | 拇指区底部导航、触控工具栏、检查更新 | 随时随地记录 |
+| 跨端浏览器 | 现代 Web | 本地优先存储、零安装即刻写作 | 全平台通用 |
 
-[^1]: 墨简内置了完整的 Capacitor Android 与 Electron Portable 构建配置文件，点击右上角「双端打包」即可查看一键出包方案。
+[^1]: 点击设置中的「导出与更新」可随时检查 GitHub Releases 最新版本，或将当前文档导出为 Markdown、HTML 与 PDF。
 `,
   },
   {
@@ -100,7 +100,7 @@ sequenceDiagram
 
 1. **本地优先**：无网络状态下所有编辑、预览与导出功能完全可用。
 2. **安全隔离**：每位用户的文档独立存储在 \`/users/{uid}/documents\` 路径下，由严格的安全规则保护。
-3. **单一代码库**：同一套 React + TypeScript 工程同时输出 Web PWA、Android APK 与 Windows 免安装便携 EXE。
+3. **统一体验**：桌面端与移动端保持一致的极简排版、快捷键与跨端同步体验。
 `,
   },
   {
@@ -122,16 +122,16 @@ gantt
   section 文档核心
   语法引擎与大纲跳转     :done, d1, 2026-04-01, 4d
   可视化图表构建器       :active, d2, after d1, 3d
-  section 体验与打包
+  section 体验与更新
   自定义主题与快捷键     :d3, after d2, 2d
-  APK 与便携 EXE 验证    :d4, after d3, 2d
+  双端体验与在线更新     :d4, after d3, 2d
 \`\`\`
 
 ## 关键产出
 
 - 完成 8 种常用 Mermaid 图表模板与可视化编辑模式
 - 优化移动端 390px 屏幕下的底栏布局与触控响应
-- 提供标准化的 GitHub Actions 自动构建脚本
+- 接入 GitHub Releases 在线版本检查与自动升级能力
 `,
   },
 ];

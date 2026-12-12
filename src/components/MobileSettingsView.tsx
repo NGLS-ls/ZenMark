@@ -24,8 +24,9 @@ import type {
 } from '../types/editor';
 import type { CustomPluginManifest, MoJianPlugin } from '../plugins/pluginApi';
 import { THEME_PRESETS } from '../utils/themes';
-import { usePWAInstall } from '../hooks/usePWAInstall';
+import type { AppUpdaterController } from '../hooks/useAppUpdater';
 import { PluginManagerPanel } from './PluginManagerPanel';
+import { UpdateCheckSection } from './UpdateCheckSection';
 
 type MobileSubPage = 'root' | 'theme' | 'plugins' | 'sync' | 'export';
 
@@ -38,6 +39,7 @@ interface MobileSettingsViewProps {
   enabledPluginIds: string[];
   customManifests: CustomPluginManifest[];
   pluginThemes: ThemePreset[];
+  updater: AppUpdaterController;
   onTogglePlugin: (pluginId: string, enabled: boolean) => void;
   onInstallCustomPlugin: (jsonText: string) => { ok: boolean; error?: string };
   onRemoveCustomPlugin: (pluginId: string) => void;
@@ -55,7 +57,7 @@ const SUBPAGE_TITLES: Record<Exclude<MobileSubPage, 'root'>, string> = {
   theme: '外观与排版',
   plugins: '插件管理',
   sync: '云端同步',
-  export: '导出与离线安装',
+  export: '导出与检查更新',
 };
 
 export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
@@ -67,6 +69,7 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
   enabledPluginIds,
   customManifests,
   pluginThemes,
+  updater,
   onTogglePlugin,
   onInstallCustomPlugin,
   onRemoveCustomPlugin,
@@ -80,7 +83,9 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
   onPrintPdf,
 }) => {
   const [subPage, setSubPage] = useState<MobileSubPage>('root');
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const currentVersion =
+    updater.updateInfo?.current_version || updater.settings?.current_version || '1.0.0';
+  const hasUpdate = Boolean(updater.updateInfo?.has_update);
 
   const combinedThemes = [...THEME_PRESETS, ...pluginThemes];
   const activeThemeName =
@@ -210,8 +215,11 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
                     },
                     {
                       id: 'export' as const,
-                      title: '导出与离线安装',
-                      subtitle: '导出 Markdown / HTML / PDF',
+                      title: '导出与检查更新',
+                      subtitle:
+                        hasUpdate && updater.updateInfo?.latest_version
+                          ? `发现新版本 v${updater.updateInfo.latest_version}`
+                          : `导出 Markdown / HTML / PDF · v${currentVersion}`,
                       icon: <Download className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />,
                     },
                   ]
@@ -520,33 +528,7 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
                 </motion.button>
               </div>
 
-              <div
-                className="p-4 rounded-2xl space-y-3"
-                style={{
-                  backgroundColor: 'var(--md-surface)',
-                  border: '1px solid var(--md-border)',
-                }}
-              >
-                <div className="text-sm font-semibold">安装到手机桌面</div>
-                <p className="text-xs leading-relaxed" style={{ color: 'var(--md-muted)' }}>
-                  {isInstalled
-                    ? '当前已以独立应用形态运行，支持完全离线写作。'
-                    : isIOS
-                      ? '在 Safari 浏览器底部点击「分享」按钮，选择「添加到主屏幕」即可离线使用。'
-                      : '将墨简安装至手机主屏幕，获得全屏离线写作体验。'}
-                </p>
-                {isInstallable && !isInstalled && (
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.97 }}
-                    onClick={() => void install()}
-                    className="w-full min-h-[44px] rounded-xl text-xs font-medium text-white cursor-pointer"
-                    style={{ backgroundColor: 'var(--md-accent)' }}
-                  >
-                    立即安装到本设备
-                  </motion.button>
-                )}
-              </div>
+              <UpdateCheckSection updater={updater} compact />
             </motion.div>
           )}
         </AnimatePresence>

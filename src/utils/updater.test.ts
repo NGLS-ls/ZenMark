@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import {
+  DEFAULT_GITHUB_REPO,
+  formatErrorChain,
+  isAllowedExternalUrl,
+  isNewerVersion,
+  parseSemver,
+  parseSha256ForAsset,
+  selectReleaseAssets,
+  validateRepoSlug,
+} from './updaterLogic';
+
+const require = createRequire(import.meta.url);
+const electronCore = require('../../electron/updaterCore.cjs') as {
+  DEFAULT_GITHUB_REPO: string;
+  UTF8_BOM: Buffer;
+  validateRepoSlug: (raw: string) => string;
+  parseSemver: (raw: string) => { major: number; minor: number; patch: number; prerelease: string | null } | null;
+  isNewerVersion: (cur: string, cand: string) => boolean;
+  selectReleaseAssets: (assets: Array<{ name: string }>, platform: string) => {
+    primaryAsset: { name: string } | null;
+    checksumAsset: { name: string } | null;
+  };
+  parseSha256ForAsset: (content: string, assetName: string) => string | null;
+  verifyPeMagicHeader: (buf: Buffer) => boolean;
+  isAllowedExternalUrl: (rawUrl: string) => boolean;
+  formatErrorChain: (err: unknown) => string;
+  buildWindowsSwapScript: (opts: {
+    pid: number;
+    targetExe: string;
+    stagedExe: string;
+    workDir: string;
+  }) => Buffer;
+  sanitizeSettingsForRenderer: (
+    settings: { repo: string; github_token: string },
+    meta: { currentVersion: string; platform: string; canSelfUpdate: boolean }
+  ) => Record<string, unknown>;
+};
+
+test('SemVer parsing and upgrade comparison prevents downgrades and handles prereleases', () => {
+  assert.deepEqual(parseSemver('v1.2.3'), { major: 1, minor: 2, patch: 3, prerelease: null });
+  assert.deepEqual(parseSemver('V2.0.1-beta.2+build9'), {
+    major: 2,
+    minor: 0,
+    patch: 1,
+    prerelease: 'beta.2',
+  });
+  assert.equal(parseSemver('not-a-version'), null);
+
+  for (const fn of [isNewerVersion, electronCore.isNewerVersion]) {
+    assert.equal(fn('1.0.0', 'v1.0.1'), true);
+    assert.equal(fn('1.0.0', '1.1.0'), true);
+    assert.equal(fn('1.9.9', '2.0.0'), true);
+    assert.equal(fn('1.2.0-rc.1', '1.2.0'), true);
+    assert.equal(fn('1.2.0-beta.1', '1.2.0-beta.2'), true);
+
+    assert.equal(fn('1.0.0', 'v1.0.0'), false);
+    assert.equal(fn('1.2.0', '1.1.9'), false);
+    assert.equal(fn('1.2.0', '1.2.0-rc.1'), false);
+    assert.equal(fn('1.0.0', 'invalid'), false);
+  }
+});
+
+test('validateRepoSlug accepts valid owner/repo and rejects injection payloads', () => {
+  assert.equal(DEFAULT_GITHUB_REPO, 'NGLS-ls/ZenMark');
+  assert.equal(electronCore.DEFAULT_GITHUB_REPO, 'NGLS-ls/ZenMark');
+
+  for (const validate of [validateRepoSlug, electronCore.validateRepoSlug]) {
+    assert.equal(validate('  NGLS-ls/ZenMark  '), 'NGLS-ls/ZenMark');
+    assert.equal(validate('owner_1.0/repo-2.x'), 'owner_1.0/repo-2.x');
+
+    assert.throws(() => validate('https://github.com/NGLS-ls/ZenMark'));
+    assert.throws(() => validate('../evil/ZenMark'));
+    assert.throws(() => validate('NGLS-ls/..'));
+    assert.throws(() => validate('NGLS-ls/ZenMark/extra'));
+    assert.throws(() => validate('NGLS-ls/Zen Mark'));
+    assert.throws(() => validate('only-one-part'));
+    assert.throws(() => validate(''));
+  }
+});
+
+test('parseSha256ForAsset supports UTF-8 BOM, CRLF, binary * prefix, and case-insensitive matching', () => {
+  const hashWin = 'A'.repeat(64);
+  const hashApk = '0123456789abcdef'.repeat(4);
+  const content = `\uFEFF${hashWin}  *MoJian-Markdown-Portable-1.2.0.exe\r\n${hashApk}  release-apk/MoJian-Markdown-Android-Release.apk\r\n# comment\r\nshort  broken.exe\r\n`;
+
+  for (const parse of [parseSha256ForAsset, electronCore.parseSha256ForAsset]) {
+    assert.equal(parse(content, 'mojian-markdown-portable-1.2.0.exe'), hashWin.toLowerCase());
+    assert.equal(parse(content, 'MoJian-Markdown-Android-Release.apk'), hashApk);
+    assert.equal(parse(content, 'broken.exe'), null);
+    assert.equal(parse(content, 'missing.exe'), null);
+  }
+});
+
+test('selectReleaseAssets matches platform installer and SHA256SUMS accurately', () => {
+  const assets = [
+    { name: 'MoJian-Markdown-Android-Release.apk', size: 12_000_000 },
+    { name: 'MoJian-Markdown-Portable-1.2.0.exe', size: 88_000_000 },
+    { name: 'SHA256SUMS.txt', size: 256 },
+  ];
+
+  const win = selectReleaseAssets(assets, 'windows');
+  assert.equal(win.primaryAsset?.name, 'MoJian-Markdown-Portable-1.2.0.exe');
+  assert.equal(win.checksumAsset?.name, 'SHA256SUMS.txt');
+
+  const android = selectReleaseAssets(assets, 'android');
+  assert.equal(android.primaryAsset?.name, 'MoJian-Markdown-Android-Release.apk');
+  assert.equal(android.checksumAsset?.name, 'SHA256SUMS.txt');
+
+  const winCore = electronCore.selectReleaseAssets(assets, 'windows');
+  assert.equal(winCore.primaryAsset?.name, 'MoJian-Markdown-Portable-1.2.0.exe');
+  assert.equal(winCore.checksumAsset?.name, 'SHA256SUMS.txt');
+});
+
+test('isAllowedExternalUrl strictly permits only https://github.com/ URLs', () => {
+  for (const check of [isAllowedExternalUrl, electronCore.isAllowedExternalUrl]) {
+    assert.equal(check('https://github.com/NGLS-ls/ZenMark/releases/tag/v1.0.0'), true);
+    assert.equal(check('http://github.com/NGLS-ls/ZenMark'), false);
+    assert.equal(check('https://evil.com/github.com/NGLS-ls/ZenMark'), false);
+    assert.equal(check('https://github.com.evil.com/x'), false);
+    assert.equal(check('javascript:alert(1)'), false);
+    assert.equal(check('file:///C:/Windows/System32/calc.exe'), false);
+  }
+});
+
+test('buildWindowsSwapScript emits UTF-8 BOM, escapes single quotes and Chinese paths, and includes .bak rollback', () => {
+  const scriptBuf = electronCore.buildWindowsSwapScript({
+    pid: 4242,
+    targetExe: "D:\\O'Brien\\我的软件\\墨简\\MoJian-Markdown-Portable-1.0.0.exe",
+    stagedExe: "D:\\O'Brien\\我的软件\\墨简\\MoJian-Markdown.data\\updates\\MoJian-Markdown-Portable-1.1.0.exe",
+    workDir: "D:\\O'Brien\\我的软件\\墨简",
+  });
+
+  // Must start with UTF-8 BOM [0xEF, 0xBB, 0xBF]
+  assert.deepEqual(scriptBuf.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
+
+  const text = scriptBuf.subarray(3).toString('utf8');
+  assert.match(text, /\$OldPid = 4242/);
+  assert.match(text, /D:\\O''Brien\\我的软件\\墨简\\MoJian-Markdown-Portable-1\.0\.0\.exe/);
+  assert.match(text, /\.bak'/);
+  assert.match(text, /Copy-Item -LiteralPath \$TargetExe -Destination \$BackupExe -Force/);
+  assert.match(text, /Copy-Item -LiteralPath \$BackupExe -Destination \$TargetExe -Force/);
+  assert.match(text, /Start-Process -FilePath \$TargetExe -WorkingDirectory \$WorkDir/);
+});
+
+test('verifyPeMagicHeader, formatErrorChain, and sanitizeSettingsForRenderer enforce security invariants', () => {
+  assert.equal(electronCore.verifyPeMagicHeader(Buffer.from([0x4d, 0x5a, 0x90, 0x00])), true);
+  assert.equal(electronCore.verifyPeMagicHeader(Buffer.from('<!DOCTYPE html>')), false);
+  assert.equal(electronCore.verifyPeMagicHeader(Buffer.from([0x4d])), false);
+
+  const rootErr = new Error('TLS handshake failed');
+  const wrapped = new Error('fetch failed', { cause: rootErr });
+  assert.equal(formatErrorChain(wrapped), 'fetch failed -> TLS handshake failed');
+  assert.equal(electronCore.formatErrorChain(wrapped), 'fetch failed -> TLS handshake failed');
+
+  const safe = electronCore.sanitizeSettingsForRenderer(
+    { repo: 'NGLS-ls/ZenMark', github_token: 'ghp_super_secret_token_12345' },
+    { currentVersion: '1.0.0', platform: 'windows', canSelfUpdate: true }
+  );
+  assert.equal(safe.has_token, true);
+  assert.equal('github_token' in safe, false);
+  assert.equal(JSON.stringify(safe).includes('ghp_super_secret'), false);
+});

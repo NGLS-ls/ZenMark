@@ -1,0 +1,74 @@
+export type UpdaterPlatform = 'windows' | 'android' | 'web';
+
+export interface UpdaterSettingsView {
+  current_version: string;
+  repo: string;
+  has_token: boolean;
+  platform: UpdaterPlatform;
+  can_self_update: boolean;
+}
+
+export interface SaveUpdaterSettingsPayload {
+  repo: string;
+  github_token: string | null;
+  clear_token: boolean;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  tag_name: string | null;
+  has_update: boolean;
+  auth_required: boolean;
+  has_token: boolean;
+  repo: string;
+  platform: UpdaterPlatform;
+  can_self_update: boolean;
+  release_title: string | null;
+  release_notes: string | null;
+  release_url: string | null;
+  published_at: string | null;
+  asset_name: string | null;
+  asset_size: number | null;
+  download_url: string | null;
+  api_asset_url?: string | null;
+  checksum_url: string | null;
+  checksum_api_url?: string | null;
+  detail: string;
+}
+
+export interface UpdateProgressPayload {
+  stage: 'checking' | 'downloading' | 'verifying' | 'applying' | 'done';
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface ApplyUpdateResult {
+  will_restart: boolean;
+  staged_path?: string;
+  message: string;
+}
+
+export interface MojianUpdaterBridge {
+  getSettings: () => Promise<UpdaterSettingsView>;
+  saveSettings: (payload: SaveUpdaterSettingsPayload) => Promise<UpdaterSettingsView>;
+  checkUpdate: () => Promise<UpdateCheckResult>;
+  downloadAndApply: () => Promise<ApplyUpdateResult>;
+  openExternalUrl: (url: string) => Promise<boolean>;
+  onProgress: (callback: (payload: UpdateProgressPayload) => void) => () => void;
+}
+
+export interface MojianDesktopBridge {
+  isElectron: boolean;
+  openMarkdownFile: () => Promise<{ filePath: string; name: string; content: string } | null>;
+  saveMarkdownFile: (defaultName: string, content: string) => Promise<boolean>;
+  updater?: MojianUpdaterBridge;
+}
+
+declare global {
+  interface Window {
+    mojianDesktop?: MojianDesktopBridge;
+  }
+}
