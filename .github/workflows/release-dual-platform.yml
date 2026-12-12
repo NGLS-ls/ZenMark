@@ -92,8 +92,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under ${SDK_ROOT}/cmdline-tools" >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="${SDK_ROOT}" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --sdk_root="${SDK_ROOT}" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - name: Install dependencies
         run: npm ci
       - name: Sync version from Git tag or dispatch input
@@ -137,6 +149,7 @@ jobs:
         run: |
           mkdir -p release-apk
           cd android
+          chmod +x gradlew
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
             ./gradlew assembleRelease \
@@ -144,10 +157,12 @@ jobs:
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
-            cp app/build/outputs/apk/release/*.apk "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Release.apk"
+            APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Release.apk"
           else
             ./gradlew assembleDebug
-            cp app/build/outputs/apk/debug/*.apk "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Debug.apk"
+            APK_FILE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Debug.apk"
           fi
           cd ../release-apk
           sha256sum *.apk > SHA256SUMS-android.txt
