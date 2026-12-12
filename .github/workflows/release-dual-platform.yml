@@ -92,6 +92,41 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Setup Gradle cache & Maven Central mirror (bypass HTTP 429)
+        uses: gradle/actions/setup-gradle@v4
+      - name: Configure Gradle Maven Central mirror
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat << 'EOF' > "$HOME/.gradle/init.d/maven-mirrors.gradle"
+          import java.net.URI
+          import org.gradle.api.artifacts.dsl.RepositoryHandler
+          import org.gradle.api.artifacts.repositories.ArtifactRepository
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          def mirrorUri = URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+          def rewriteMavenCentral = { RepositoryHandler repos ->
+              repos.all { ArtifactRepository repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url != null) {
+                      def url = repo.url.toString()
+                      if (url.startsWith('https://repo.maven.apache.org/maven2') ||
+                          url.startsWith('https://repo1.maven.org/maven2') ||
+                          url.startsWith('http://repo.maven.apache.org/maven2')) {
+                          repo.url = mirrorUri
+                      }
+                  }
+              }
+          }
+
+          settingsEvaluated { settings ->
+              rewriteMavenCentral(settings.pluginManagement.repositories)
+              rewriteMavenCentral(settings.dependencyResolutionManagement.repositories)
+          }
+
+          allprojects {
+              rewriteMavenCentral(buildscript.repositories)
+              rewriteMavenCentral(repositories)
+          }
+          EOF
       - name: Configure Android SDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -150,9 +185,20 @@ jobs:
           mkdir -p release-apk
           cd android
           chmod +x gradlew
+          run_gradle() {
+            for attempt in 1 2 3; do
+              echo "Running Gradle (attempt ${attempt}/3)..."
+              if ./gradlew "$@" --max-workers=2; then
+                return 0
+              fi
+              echo "Gradle attempt ${attempt} failed, retrying in 10s..."
+              sleep 10
+            done
+            return 1
+          }
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
-            ./gradlew assembleRelease \
+            run_gradle assembleRelease \
               -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
@@ -160,7 +206,7 @@ jobs:
             APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
             cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Release.apk"
           else
-            ./gradlew assembleDebug
+            run_gradle assembleDebug
             APK_FILE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
             cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Debug.apk"
           fi
