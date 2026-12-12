@@ -8,7 +8,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { MarkdownDoc } from '../types/editor';
-import { computeDocStats } from '../utils/markdownEngine';
+import { computeDocStats } from '../utils/docOutline';
 
 interface MobileDocsViewProps {
   docs: MarkdownDoc[];

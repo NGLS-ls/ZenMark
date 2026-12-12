@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { HeadingItem, MarkdownDoc } from '../types/editor';
-import { computeDocStats } from '../utils/markdownEngine';
+import { computeDocStats } from '../utils/docOutline';
 
 interface SidebarProps {
   docs: MarkdownDoc[];

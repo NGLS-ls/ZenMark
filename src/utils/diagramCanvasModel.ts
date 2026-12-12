@@ -41,6 +41,17 @@ export interface ComputedEdgeGeometry {
   waypoints: Array<{ x: number; y: number }>;
 }
 
+export const NODE_HEIGHT = 54;
+
+export function getNodeWidth(label: string, shape: NodeShape): number {
+  const visualWidth = Array.from(label || '').reduce(
+    (acc, ch) => acc + (ch.charCodeAt(0) > 255 ? 13.5 : 8),
+    0
+  );
+  const base = Math.max(114, Math.min(220, Math.round(visualWidth + 40)));
+  return shape === 'diamond' ? Math.max(134, base + 18) : base;
+}
+
 export const NODE_COLORS = [
   { id: 'slate', label: '默认中性', hex: '#3B82F6' },
   { id: 'emerald', label: '青翠绿', hex: '#10B981' },
@@ -223,6 +234,8 @@ export function computeEdgePath(
   const canUseSideToTopBottomElbow =
     Math.abs(dx) > from.width / 2 + 28 && Math.abs(dy) > from.height / 2 + 24;
 
+  const STRAIGHT_SNAP_PX = 12;
+
   if (canUseSideToTopBottomElbow) {
     const goRight = dx >= 0;
     const goDown = dy >= 0;
@@ -255,10 +268,11 @@ export function computeEdgePath(
     const ex = tcx;
     const ey = goDown ? to.y - endPad : to.y + to.height + endPad;
 
-    if (Math.abs(ex - sx) < 4) {
+    if (Math.abs(ex - sx) <= STRAIGHT_SNAP_PX) {
+      const alignedX = Math.round((sx + ex) / 2);
       waypoints = [
-        { x: sx, y: sy },
-        { x: ex, y: ey },
+        { x: alignedX, y: sy },
+        { x: alignedX, y: ey },
       ];
     } else {
       const midY = (sy + ey) / 2;
@@ -277,10 +291,11 @@ export function computeEdgePath(
     const ex = goRight ? to.x - endPad : to.x + to.width + endPad;
     const ey = tcy;
 
-    if (Math.abs(ey - sy) < 4) {
+    if (Math.abs(ey - sy) <= STRAIGHT_SNAP_PX) {
+      const alignedY = Math.round((sy + ey) / 2);
       waypoints = [
-        { x: sx, y: sy },
-        { x: ex, y: ey },
+        { x: sx, y: alignedY },
+        { x: ex, y: alignedY },
       ];
     } else {
       const midX = (sx + ex) / 2;
@@ -322,26 +337,81 @@ export function computeEdgePath(
   };
 }
 
-export function autoLayoutNodes(
+/**
+ * Snap a dragged node's center X/Y magnetically to nearby nodes' centers for crisp straight arrows.
+ */
+export function snapNodeToAlignmentGuides(
+  dragged: CanvasNode,
+  candidateX: number,
+  candidateY: number,
+  otherNodes: CanvasNode[],
+  threshold = 10
+): { x: number; y: number; guideX: number | null; guideY: number | null } {
+  const dw = getNodeWidth(dragged.label, dragged.shape);
+  const dh = NODE_HEIGHT;
+  const candCenterX = candidateX + dw / 2;
+  const candCenterY = candidateY + dh / 2;
+
+  let snappedX = Math.max(20, Math.round(candidateX / 10) * 10);
+  let snappedY = Math.max(20, Math.round(candidateY / 10) * 10);
+  let guideX: number | null = null;
+  let guideY: number | null = null;
+  let bestDx = threshold + 1;
+  let bestDy = threshold + 1;
+
+  for (const other of otherNodes) {
+    if (other.id === dragged.id) continue;
+    const ow = getNodeWidth(other.label, other.shape);
+    const otherCenterX = other.x + ow / 2;
+    const otherCenterY = other.y + dh / 2;
+
+    const dx = Math.abs(candCenterX - otherCenterX);
+    if (dx <= threshold && dx < bestDx) {
+      bestDx = dx;
+      snappedX = Math.max(20, Math.round(otherCenterX - dw / 2));
+      guideX = Math.round(otherCenterX);
+    }
+
+    const dy = Math.abs(candCenterY - otherCenterY);
+    if (dy <= threshold && dy < bestDy) {
+      bestDy = dy;
+      snappedY = Math.max(20, Math.round(otherCenterY - dh / 2));
+      guideY = Math.round(otherCenterY);
+    }
+  }
+
+  return { x: snappedX, y: snappedY, guideX, guideY };
+}
+
+/**
+ * Beautify and center-align all nodes using topological layering, barycenter crossing
+ * minimization, and actual per-node widths so connecting arrows align dead-straight.
+ */
+export function beautifyCanvasLayout(
   direction: 'LR' | 'TD',
   nodes: CanvasNode[],
   edges: CanvasEdge[]
 ): CanvasNode[] {
   if (nodes.length === 0) return [];
+
   const inDegree = new Map<string, number>();
   const adj = new Map<string, string[]>();
+  const parents = new Map<string, string[]>();
   nodes.forEach((n) => {
     inDegree.set(n.id, 0);
     adj.set(n.id, []);
+    parents.set(n.id, []);
   });
 
   edges.forEach((e) => {
-    if (adj.has(e.from) && inDegree.has(e.to)) {
+    if (e.from !== e.to && adj.has(e.from) && inDegree.has(e.to)) {
       adj.get(e.from)!.push(e.to);
+      parents.get(e.to)!.push(e.from);
       inDegree.set(e.to, (inDegree.get(e.to) || 0) + 1);
     }
   });
 
+  // Cycle-safe longest-path layering
   const level = new Map<string, number>();
   const queue: string[] = [];
   nodes.forEach((n) => {
@@ -356,48 +426,134 @@ export function autoLayoutNodes(
   }
 
   let head = 0;
-  while (head < queue.length) {
+  const maxSteps = Math.max(nodes.length * 6, 32);
+  while (head < queue.length && head < maxSteps) {
     const curr = queue[head++];
     const currLv = level.get(curr) || 0;
     for (const next of adj.get(curr) || []) {
-      const nextLv = Math.max(level.get(next) || 0, currLv + 1);
-      if (!level.has(next) || nextLv > (level.get(next) || 0)) {
+      const nextLv = currLv + 1;
+      const existing = level.get(next);
+      if (existing === undefined || (nextLv > existing && nextLv < nodes.length)) {
         level.set(next, nextLv);
-        if (queue.length < nodes.length * 4) queue.push(next);
+        queue.push(next);
       }
     }
   }
 
-  const buckets = new Map<number, CanvasNode[]>();
+  // Assign any remaining cycle/disconnected nodes
+  for (const n of nodes) {
+    if (!level.has(n.id)) {
+      level.set(n.id, 0);
+    }
+  }
+
+  const maxLevel = Math.max(0, ...Array.from(level.values()));
+  const layers: CanvasNode[][] = Array.from({ length: maxLevel + 1 }, () => []);
   nodes.forEach((n) => {
-    const lv = level.get(n.id) ?? 0;
-    if (!buckets.has(lv)) buckets.set(lv, []);
-    buckets.get(lv)!.push(n);
+    layers[level.get(n.id) ?? 0].push(n);
   });
 
-  const maxGroupSize = Math.max(1, ...Array.from(buckets.values()).map((g) => g.length));
+  // Barycenter crossing minimization (2 forward + backward sweeps)
+  const orderIndex = new Map<string, number>();
+  const refreshOrder = () => {
+    layers.forEach((layer) => {
+      layer.forEach((n, idx) => orderIndex.set(n.id, idx));
+    });
+  };
+  refreshOrder();
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let lv = 1; lv < layers.length; lv++) {
+      layers[lv].sort((a, b) => {
+        const ap = parents.get(a.id) || [];
+        const bp = parents.get(b.id) || [];
+        const aAvg =
+          ap.length > 0
+            ? ap.reduce((sum, id) => sum + (orderIndex.get(id) ?? 0), 0) / ap.length
+            : orderIndex.get(a.id) ?? 0;
+        const bAvg =
+          bp.length > 0
+            ? bp.reduce((sum, id) => sum + (orderIndex.get(id) ?? 0), 0) / bp.length
+            : orderIndex.get(b.id) ?? 0;
+        return aAvg - bAvg;
+      });
+      refreshOrder();
+    }
+    for (let lv = layers.length - 2; lv >= 0; lv--) {
+      layers[lv].sort((a, b) => {
+        const ac = adj.get(a.id) || [];
+        const bc = adj.get(b.id) || [];
+        const aAvg =
+          ac.length > 0
+            ? ac.reduce((sum, id) => sum + (orderIndex.get(id) ?? 0), 0) / ac.length
+            : orderIndex.get(a.id) ?? 0;
+        const bAvg =
+          bc.length > 0
+            ? bc.reduce((sum, id) => sum + (orderIndex.get(id) ?? 0), 0) / bc.length
+            : orderIndex.get(b.id) ?? 0;
+        return aAvg - bAvg;
+      });
+      refreshOrder();
+    }
+  }
+
   const positioned = new Map<string, { x: number; y: number }>();
-  for (const [lv, group] of buckets.entries()) {
-    group.forEach((n, idx) => {
-      if (direction === 'LR') {
-        const yGap = 135;
-        const totalH = (maxGroupSize - 1) * yGap;
-        const groupH = (group.length - 1) * yGap;
-        const offsetY = (totalH - groupH) / 2;
+
+  if (direction === 'LR') {
+    const colGap = 86;
+    const rowGap = 116;
+    const marginX = 56;
+    const marginY = 64;
+    const maxLayerCount = Math.max(1, ...layers.map((g) => g.length));
+    const totalCenterY = marginY + ((maxLayerCount - 1) * rowGap) / 2 + NODE_HEIGHT / 2;
+
+    let cursorX = marginX;
+    for (const group of layers) {
+      if (group.length === 0) continue;
+      const colMaxW = Math.max(...group.map((n) => getNodeWidth(n.label, n.shape)));
+      const colCenterX = cursorX + colMaxW / 2;
+      const groupSpanY = (group.length - 1) * rowGap;
+      const startCenterY = totalCenterY - groupSpanY / 2;
+
+      group.forEach((n, idx) => {
+        const w = getNodeWidth(n.label, n.shape);
+        const cy = startCenterY + idx * rowGap;
         positioned.set(n.id, {
-          x: 70 + lv * 240,
-          y: 70 + offsetY + idx * yGap,
+          x: Math.round(colCenterX - w / 2),
+          y: Math.round(cy - NODE_HEIGHT / 2),
         });
-      } else {
-        const xGap = 280;
-        const totalW = (maxGroupSize - 1) * xGap;
-        const groupW = (group.length - 1) * xGap;
-        const offsetX = (totalW - groupW) / 2;
+      });
+
+      cursorX += colMaxW + colGap;
+    }
+  } else {
+    const colGap = 60;
+    const rowGap = 128;
+    const marginX = 64;
+    const marginY = 56;
+
+    const rowWidths = layers.map((group) => {
+      if (group.length === 0) return 0;
+      const sumW = group.reduce((sum, n) => sum + getNodeWidth(n.label, n.shape), 0);
+      return sumW + (group.length - 1) * colGap;
+    });
+    const maxRowW = Math.max(240, ...rowWidths);
+    const canvasCenterX = marginX + maxRowW / 2;
+
+    layers.forEach((group, lv) => {
+      if (group.length === 0) return;
+      const rowW = rowWidths[lv];
+      let cursorX = canvasCenterX - rowW / 2;
+      const y = marginY + lv * rowGap;
+
+      group.forEach((n) => {
+        const w = getNodeWidth(n.label, n.shape);
         positioned.set(n.id, {
-          x: 90 + offsetX + idx * xGap,
-          y: 55 + lv * 145,
+          x: Math.round(cursorX),
+          y: Math.round(y),
         });
-      }
+        cursorX += w + colGap;
+      });
     });
   }
 
@@ -405,6 +561,14 @@ export function autoLayoutNodes(
     const pos = positioned.get(n.id);
     return pos ? { ...n, x: pos.x, y: pos.y } : n;
   });
+}
+
+export function autoLayoutNodes(
+  direction: 'LR' | 'TD',
+  nodes: CanvasNode[],
+  edges: CanvasEdge[]
+): CanvasNode[] {
+  return beautifyCanvasLayout(direction, nodes, edges);
 }
 
 function formatNodeSyntax(node: CanvasNode): string {

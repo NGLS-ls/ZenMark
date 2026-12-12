@@ -7,8 +7,15 @@ import {
   type NodeViewProps,
 } from '@tiptap/react';
 import katex from 'katex';
-import mermaid from 'mermaid';
 import { Check, Copy, GitBranch, Sigma, Trash2, Edit3 } from 'lucide-react';
+
+let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
+function loadMermaid() {
+  if (!mermaidModulePromise) {
+    mermaidModulePromise = import('mermaid');
+  }
+  return mermaidModulePromise;
+}
 
 const LANGUAGES = [
   'typescript',
@@ -136,15 +143,17 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, dele
 
   useEffect(() => {
     let cancelled = false;
-    mermaid.initialize({
-      startOnLoad: false,
-      theme: isDark ? 'dark' : 'neutral',
-      securityLevel: 'strict',
-      fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
-    });
 
     const render = async () => {
       try {
+        const { default: mermaid } = await loadMermaid();
+        if (cancelled) return;
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: isDark ? 'dark' : 'neutral',
+          securityLevel: 'strict',
+          fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
+        });
         const id = `mojian-live-mermaid-${++inlineMermaidSeq}`;
         const result = await mermaid.render(id, code.trim());
         if (!cancelled) {

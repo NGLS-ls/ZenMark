@@ -132,7 +132,16 @@ function selectReleaseAssets(assets, platform = 'windows') {
   } else {
     const exes = list.filter((a) => lower(a).endsWith('.exe'));
     primaryAsset =
-      exes.find((a) => (lower(a).includes('mojian') || lower(a).includes('zenmark')) && lower(a).includes('portable')) ||
+      exes.find(
+        (a) =>
+          (lower(a).includes('mojian') || lower(a).includes('zenmark')) &&
+          (lower(a).includes('setup') || lower(a).includes('installer'))
+      ) ||
+      exes.find(
+        (a) =>
+          (lower(a).includes('mojian') || lower(a).includes('zenmark')) &&
+          lower(a).includes('portable')
+      ) ||
       exes.find((a) => lower(a).includes('mojian') || lower(a).includes('zenmark')) ||
       exes[0] ||
       null;
@@ -283,6 +292,60 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
 }
 
 /**
+ * Build Windows PowerShell 5.1 UTF-8 BOM script for NSIS silent in-place upgrade & relaunch.
+ */
+function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir }) {
+  const safePid = Number.isInteger(pid) && pid > 0 ? pid : 0;
+  const escapedInstaller = escapePsSingleQuoted(installerExe);
+  const escapedTarget = escapePsSingleQuoted(targetExe);
+  const escapedWorkDir = escapePsSingleQuoted(workDir);
+
+  const scriptBody = [
+    "$ErrorActionPreference = 'Stop'",
+    `$OldPid = ${safePid}`,
+    `$InstallerExe = '${escapedInstaller}'`,
+    `$TargetExe = '${escapedTarget}'`,
+    `$WorkDir = '${escapedWorkDir}'`,
+    '',
+    'for ($i = 0; $i -lt 40; $i++) {',
+    '    if ($OldPid -le 0 -or -not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }',
+    '    Start-Sleep -Milliseconds 500',
+    '}',
+    '',
+    '$proc = Start-Process -FilePath $InstallerExe -ArgumentList \'/S\' -Wait -PassThru',
+    'if ($proc.ExitCode -ne 0) {',
+    '    exit $proc.ExitCode',
+    '}',
+    '',
+    'try { Remove-Item -LiteralPath $InstallerExe -Force -ErrorAction SilentlyContinue } catch {}',
+    'if (Test-Path -LiteralPath $TargetExe) {',
+    '    Start-Process -FilePath $TargetExe -WorkingDirectory $WorkDir',
+    '}',
+    'try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}',
+    '',
+  ].join('\r\n');
+
+  return Buffer.concat([UTF8_BOM, Buffer.from(scriptBody, 'utf8')]);
+}
+
+/**
+ * Extract Markdown file paths passed via Windows Explorer Open-With / double-click argv.
+ */
+function extractMarkdownFileArgs(argv, isPackaged) {
+  const list = Array.isArray(argv) ? argv.slice(isPackaged ? 1 : 2) : [];
+  const results = [];
+  for (const rawArg of list) {
+    if (typeof rawArg !== 'string') continue;
+    const trimmed = rawArg.trim().replace(/^"(.*)"$/, '$1');
+    if (!trimmed || trimmed.startsWith('-') || trimmed === '.') continue;
+    if (/\.(md|markdown|mdown|mkd|txt)$/i.test(trimmed)) {
+      results.push(trimmed);
+    }
+  }
+  return results;
+}
+
+/**
  * Never expose raw GitHub tokens to the renderer process.
  */
 function sanitizeSettingsForRenderer(settings, { currentVersion, platform, canSelfUpdate }) {
@@ -309,5 +372,7 @@ module.exports = {
   formatErrorChain,
   escapePsSingleQuoted,
   buildWindowsSwapScript,
+  buildWindowsNsisUpdateScript,
+  extractMarkdownFileArgs,
   sanitizeSettingsForRenderer,
 };

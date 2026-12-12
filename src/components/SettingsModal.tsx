@@ -4,13 +4,10 @@ import type { User } from 'firebase/auth';
 import {
   ArrowUpCircle,
   Cloud,
-  Download,
-  FileText,
   Keyboard,
   LogIn,
   LogOut,
   Palette,
-  Printer,
   Puzzle,
   RefreshCw,
   RotateCcw,
@@ -59,9 +56,6 @@ interface SettingsModalProps {
   onSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onForceSync: () => Promise<void>;
-  onExportMd: () => void;
-  onExportHtml: () => void;
-  onPrintPdf: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -84,9 +78,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSignIn,
   onSignOut,
   onForceSync,
-  onExportMd,
-  onExportHtml,
-  onPrintPdf,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [recordingAction, setRecordingAction] = useState<ShortcutActionId | null>(null);
@@ -146,7 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'sync', label: '云端同步', icon: <Cloud className="w-4 h-4" /> },
     {
       id: 'update',
-      label: '导出与更新',
+      label: '检查更新',
       icon: <ArrowUpCircle className="w-4 h-4" />,
       badge: Boolean(updater.updateInfo?.has_update),
     },
@@ -663,48 +654,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {activeTab === 'update' && (
               <section className="space-y-5">
-                <div className="space-y-2.5">
-                  <h3 className="text-sm font-semibold">导出当前文档</h3>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={onExportMd}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--md-surface)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      导出 Markdown (.md)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onExportHtml}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--md-surface)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      导出独立网页 (.html)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onPrintPdf}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--md-surface)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      打印 / 另存为 PDF
-                    </button>
-                  </div>
-                </div>
-
                 {/* GitHub Releases Online Update Check Area */}
                 <UpdateCheckSection updater={updater} />
               </section>

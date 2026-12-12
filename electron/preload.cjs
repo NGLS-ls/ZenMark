@@ -3,8 +3,17 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('mojianDesktop', {
   isElectron: true,
   openMarkdownFile: () => ipcRenderer.invoke('dialog:openMarkdown'),
-  saveMarkdownFile: (defaultName, content) =>
-    ipcRenderer.invoke('dialog:saveMarkdown', { defaultName, content }),
+  saveMarkdownFile: (defaultName, content, filePath) =>
+    ipcRenderer.invoke('dialog:saveMarkdown', { defaultName, content, filePath }),
+  consumePendingFiles: () => ipcRenderer.invoke('file:consumePending'),
+  onFileOpened: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('file:opened', handler);
+    return () => {
+      ipcRenderer.removeListener('file:opened', handler);
+    };
+  },
   updater: {
     getSettings: () => ipcRenderer.invoke('updater:getSettings'),
     saveSettings: (payload) => ipcRenderer.invoke('updater:saveSettings', payload),

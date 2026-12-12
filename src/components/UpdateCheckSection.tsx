@@ -268,8 +268,8 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
                 <span>
                   {canSelfUpdate
                     ? updateInfo.checksum_url
-                      ? 'SHA256 + PE 校验 + .bak 自动回滚'
-                      : 'PE 文件头校验 + .bak 自动回滚'
+                      ? 'SHA256 + PE 完整性校验 · 自动安装升级'
+                      : 'PE 文件头校验 · 自动安装升级'
                     : updateInfo.checksum_url
                       ? '官方 Release · 附带 SHA256 校验'
                       : '官方 GitHub Release 分发'}

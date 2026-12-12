@@ -11,12 +11,39 @@ files:
   - "!node_modules/**/*"
 extraMetadata:
   main: electron/main.cjs
+fileAssociations:
+  - ext: md
+    name: Markdown Document
+    description: Markdown 文档 (墨简 Markdown)
+    mimeType: text/markdown
+    role: Editor
+  - ext: markdown
+    name: Markdown Document
+    description: Markdown 文档 (墨简 Markdown)
+    mimeType: text/markdown
+    role: Editor
+  - ext: mdown
+    name: Markdown Document
+    description: Markdown 文档 (墨简 Markdown)
+    mimeType: text/markdown
+    role: Editor
 win:
   icon: public/pwa-512x512.png
   target:
-    - target: portable
+    - target: nsis
       arch:
         - x64
-  artifactName: ${productName}-Portable-${version}.${ext}
-portable:
+  artifactName: ${productName}-Setup-${version}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  menuCategory: true
+  shortcutName: 墨简 Markdown
+  uninstallDisplayName: 墨简 Markdown
+  runAfterFinish: true
   unicode: true
+  include: electron/installer.nsh
+  deleteAppDataOnUninstall: false

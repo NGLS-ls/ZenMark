@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
@@ -39,12 +39,7 @@ import {
   matchShortcutAction,
   type MarkdownEditCommand,
 } from './utils/shortcuts';
-import {
-  buildStandaloneHtmlDocument,
-  computeDocStats,
-  extractHeadings,
-  renderMarkdownToHtml,
-} from './utils/markdownEngine';
+import { computeDocStats, extractHeadings } from './utils/docOutline';
 import { SEED_DOCUMENTS } from './utils/seedDocs';
 import { auth, googleProvider } from './services/firebase';
 import {
@@ -67,10 +62,21 @@ import {
   type ActiveFormatState,
   type LiveEditorHandle,
 } from './components/LiveMarkdownEditor';
-import { GraphicalDiagramEditor } from './components/GraphicalDiagramEditor';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import type { SettingsTab } from './components/SettingsModal';
+import type { OpenedLocalMarkdownFile } from './types/updater';
 import { MobileDocsView } from './components/MobileDocsView';
 import { MobileSettingsView } from './components/MobileSettingsView';
+
+const GraphicalDiagramEditor = lazy(() =>
+  import('./components/GraphicalDiagramEditor').then((m) => ({
+    default: m.GraphicalDiagramEditor,
+  }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({
+    default: m.SettingsModal,
+  }))
+);
 
 const DOCS_STORAGE_KEY = 'mojian_markdown_docs_v1';
 const PREFS_STORAGE_KEY = 'mojian_markdown_prefs_v1';
@@ -546,6 +552,76 @@ export default function App() {
     [activeDoc.content, updateActiveDoc, showToast]
   );
 
+  // Open local Markdown file (from Electron double-click / Open With / native dialog)
+  const openLocalMarkdownPayload = useCallback(
+    (payload: OpenedLocalMarkdownFile) => {
+      const now = Date.now();
+      const title = payload.name || '未命名文档';
+      let targetId = '';
+      setDocs((prev) => {
+        const existing = prev.find((d) => d.filePath && d.filePath === payload.filePath);
+        if (existing) {
+          targetId = existing.id;
+          return prev.map((d) =>
+            d.id === existing.id
+              ? { ...d, title, content: payload.content, updatedAt: now }
+              : d
+          );
+        }
+        const created: MarkdownDoc = {
+          id: `doc-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          title,
+          folder: '本地文件',
+          pinned: false,
+          tags: [],
+          createdAt: now,
+          updatedAt: now,
+          content: payload.content,
+          filePath: payload.filePath,
+        };
+        targetId = created.id;
+        return [created, ...prev];
+      });
+      if (targetId) {
+        setActiveDocId(targetId);
+      }
+      setMobileView('editor');
+      showToast(`已打开「${title}」`);
+    },
+    [showToast]
+  );
+
+  // Consume cold-start & warm-start .md files opened via Windows Explorer in Electron
+  useEffect(() => {
+    const desktop = window.mojianDesktop;
+    if (!desktop) return;
+
+    void desktop.consumePendingFiles?.().then((files) => {
+      if (Array.isArray(files)) {
+        files.forEach((f) => openLocalMarkdownPayload(f));
+      }
+    });
+
+    const unsub = desktop.onFileOpened?.((payload) => {
+      openLocalMarkdownPayload(payload);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [openLocalMarkdownPayload]);
+
+  const handleTriggerImport = useCallback(async () => {
+    const desktop = window.mojianDesktop;
+    if (desktop?.openMarkdownFile) {
+      const opened = await desktop.openMarkdownFile();
+      if (opened) {
+        openLocalMarkdownPayload(opened);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  }, [openLocalMarkdownPayload]);
+
   // Import & Export
   const handleImportMarkdownFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -575,17 +651,29 @@ export default function App() {
     e.target.value = '';
   };
 
-  const handleExportMd = useCallback(() => {
-    const filename = `${(activeDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_')}.md`;
+  const handleExportMd = useCallback(async () => {
+    const baseName = (activeDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_');
+    const filename = `${baseName}.md`;
     const finalMd = pluginRegistry.runExportTransforms(activeDoc.content);
+    if (window.mojianDesktop?.saveMarkdownFile) {
+      const res = await window.mojianDesktop.saveMarkdownFile(baseName, finalMd);
+      const saved = typeof res === 'boolean' ? res : res?.saved;
+      if (saved) {
+        showToast(`已导出 ${filename}`);
+      }
+      return;
+    }
     triggerFileDownload(filename, finalMd, 'text/markdown;charset=utf-8');
     setMobileExportSheetOpen(false);
     showToast(`已导出 ${filename}`);
   }, [activeDoc, pluginRegistry, showToast]);
 
-  const handleExportHtml = useCallback(() => {
+  const handleExportHtml = useCallback(async () => {
     const filename = `${(activeDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_')}.html`;
     const finalMd = pluginRegistry.runExportTransforms(activeDoc.content);
+    const { renderMarkdownToHtml, buildStandaloneHtmlDocument } = await import(
+      './utils/markdownEngine'
+    );
     const bodyHtml = renderMarkdownToHtml(finalMd);
     const fullHtml = buildStandaloneHtmlDocument(
       activeDoc.title || '墨简文档',
@@ -618,6 +706,18 @@ export default function App() {
   };
 
   const handleForceSync = useCallback(async () => {
+    if (window.mojianDesktop?.saveMarkdownFile && activeDoc?.filePath) {
+      const res = await window.mojianDesktop.saveMarkdownFile(
+        activeDoc.title || 'document',
+        activeDoc.content,
+        activeDoc.filePath
+      );
+      const saved = typeof res === 'boolean' ? res : res?.saved;
+      if (saved && !uid) {
+        showToast('已保存至本地文件');
+        return;
+      }
+    }
     if (!uid) {
       showToast('本地已自动保存；登录后可开启跨端云同步');
       return;
@@ -636,7 +736,7 @@ export default function App() {
       setSyncState('error');
       setSyncMessage('同步失败，请检查网络连接');
     }
-  }, [uid, docs, prefs, showToast]);
+  }, [uid, docs, prefs, activeDoc, showToast]);
 
   const toggleDarkMode = useCallback(() => {
     handleUpdatePrefs((prev) => {
@@ -696,7 +796,7 @@ export default function App() {
           setShowFindReplace((v) => !v);
           break;
         case 'exportMarkdown':
-          handleExportMd();
+          void handleExportMd();
           break;
       }
     };
@@ -856,6 +956,23 @@ export default function App() {
                     />
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
+                    {updater.updateInfo?.has_update && updater.updateInfo.latest_version && (
+                      <motion.button
+                        type="button"
+                        whileTap={{ scale: 0.92 }}
+                        onClick={() => setMobileView('settings')}
+                        aria-label={`发现新版本 v${updater.updateInfo.latest_version}`}
+                        className="px-2 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--md-bg)',
+                          border: '1px solid var(--md-accent)',
+                          color: 'var(--md-accent)',
+                        }}
+                      >
+                        <ArrowUpCircle className="w-3.5 h-3.5" />
+                        <span>更新</span>
+                      </motion.button>
+                    )}
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.9 }}
@@ -997,8 +1114,8 @@ export default function App() {
                       onSignIn={handleSignIn}
                       onSignOut={handleSignOut}
                       onForceSync={handleForceSync}
-                      onExportMd={handleExportMd}
-                      onExportHtml={handleExportHtml}
+                      onExportMd={() => void handleExportMd()}
+                      onExportHtml={() => void handleExportHtml()}
                       onPrintPdf={handlePrintPdf}
                     />
                   </motion.div>
@@ -1038,7 +1155,7 @@ export default function App() {
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.98 }}
-                      onClick={handleExportMd}
+                      onClick={() => void handleExportMd()}
                       className="w-full min-h-[48px] px-3.5 rounded-2xl flex items-center gap-3 text-sm font-medium cursor-pointer"
                       style={{ backgroundColor: 'var(--md-surface)' }}
                     >
@@ -1048,7 +1165,7 @@ export default function App() {
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.98 }}
-                      onClick={handleExportHtml}
+                      onClick={() => void handleExportHtml()}
                       className="w-full min-h-[48px] px-3.5 rounded-2xl flex items-center gap-3 text-sm font-medium cursor-pointer"
                       style={{ backgroundColor: 'var(--md-surface)' }}
                     >
@@ -1220,21 +1337,12 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => openSettingsAt('theme')}
-                  aria-label="打开主题与快捷键设置"
-                  title="主题、快捷键与设置"
-                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg cursor-pointer hover:opacity-75"
+                  aria-label="打开工作区设置与检查更新"
+                  title="设置与检查更新"
+                  className="relative min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg cursor-pointer hover:opacity-75"
                   style={{ color: 'var(--md-muted)' }}
                 >
                   <Settings className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => openSettingsAt('update')}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg text-white whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
-                  style={{ backgroundColor: 'var(--md-accent)' }}
-                >
-                  导出 / 更新
                 </button>
               </div>
             </header>
@@ -1251,7 +1359,7 @@ export default function App() {
                     onDuplicateDoc={handleDuplicateDoc}
                     onDeleteDoc={handleDeleteDoc}
                     onTogglePin={handleTogglePin}
-                    onImportFile={() => fileInputRef.current?.click()}
+                    onImportFile={() => void handleTriggerImport()}
                     onJumpToHeading={handleJumpToHeading}
                   />
                 </div>
@@ -1267,6 +1375,9 @@ export default function App() {
                     onToggleFindReplace={() => setShowFindReplace((v) => !v)}
                     rawDrawerOpen={rawDrawerOpen}
                     onToggleRawDrawer={() => setRawDrawerOpen((v) => !v)}
+                    onExportMd={() => void handleExportMd()}
+                    onExportHtml={() => void handleExportHtml()}
+                    onPrintPdf={handlePrintPdf}
                     pluginActions={pluginToolbarActions}
                     pluginContext={pluginContext}
                   />
@@ -1386,50 +1497,53 @@ export default function App() {
           </>
         )}
 
-        {/* Direct Graphical Diagram Editor (Orthogonal Polyline / Straight / Curved) */}
-        <GraphicalDiagramEditor
-          open={diagramSession.open}
-          colorMode={resolvedTheme.mode}
-          initialCode={diagramSession.initialCode}
-          isEditingExisting={Boolean(diagramSession.onSaveCallback)}
-          onClose={() => setDiagramSession({ open: false })}
-          onSave={(nextMermaidCode) => {
-            if (diagramSession.onSaveCallback) {
-              diagramSession.onSaveCallback(nextMermaidCode);
-              showToast('图表已更新');
-            } else {
-              liveEditorRef.current?.insertMermaid(nextMermaidCode);
-              showToast('已插入图形图表');
-            }
-          }}
-        />
+        {/* Direct Graphical Diagram Editor (Lazy-loaded for fast cold startup) */}
+        {diagramSession.open && (
+          <Suspense fallback={null}>
+            <GraphicalDiagramEditor
+              open={diagramSession.open}
+              colorMode={resolvedTheme.mode}
+              initialCode={diagramSession.initialCode}
+              isEditingExisting={Boolean(diagramSession.onSaveCallback)}
+              onClose={() => setDiagramSession({ open: false })}
+              onSave={(nextMermaidCode) => {
+                if (diagramSession.onSaveCallback) {
+                  diagramSession.onSaveCallback(nextMermaidCode);
+                  showToast('图表已更新');
+                } else {
+                  liveEditorRef.current?.insertMermaid(nextMermaidCode);
+                  showToast('已插入图形图表');
+                }
+              }}
+            />
+          </Suspense>
+        )}
 
-        {/* Desktop Settings Modal (Hidden on mobile where MobileSettingsView handles settings natively) */}
-        {!isMobile && (
-          <SettingsModal
-            open={settingsOpen}
-            initialTab={settingsTab}
-            prefs={prefs}
-            user={user}
-            syncState={syncState}
-            syncMessage={syncMessage}
-            allPlugins={allPlugins}
-            enabledPluginIds={enabledPluginIds}
-            customManifests={customManifests}
-            pluginThemes={pluginThemes}
-            updater={updater}
-            onTogglePlugin={handleTogglePlugin}
-            onInstallCustomPlugin={handleInstallCustomPlugin}
-            onRemoveCustomPlugin={handleRemoveCustomPlugin}
-            onClose={() => setSettingsOpen(false)}
-            onUpdatePrefs={handleUpdatePrefs}
-            onSignIn={handleSignIn}
-            onSignOut={handleSignOut}
-            onForceSync={handleForceSync}
-            onExportMd={handleExportMd}
-            onExportHtml={handleExportHtml}
-            onPrintPdf={handlePrintPdf}
-          />
+        {/* Desktop Settings Modal (Lazy-loaded; hidden on mobile where MobileSettingsView handles settings) */}
+        {!isMobile && settingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsModal
+              open={settingsOpen}
+              initialTab={settingsTab}
+              prefs={prefs}
+              user={user}
+              syncState={syncState}
+              syncMessage={syncMessage}
+              allPlugins={allPlugins}
+              enabledPluginIds={enabledPluginIds}
+              customManifests={customManifests}
+              pluginThemes={pluginThemes}
+              updater={updater}
+              onTogglePlugin={handleTogglePlugin}
+              onInstallCustomPlugin={handleInstallCustomPlugin}
+              onRemoveCustomPlugin={handleRemoveCustomPlugin}
+              onClose={() => setSettingsOpen(false)}
+              onUpdatePrefs={handleUpdatePrefs}
+              onSignIn={handleSignIn}
+              onSignOut={handleSignOut}
+              onForceSync={handleForceSync}
+            />
+          </Suspense>
         )}
 
         {/* Smooth Animated Toast Feedback */}

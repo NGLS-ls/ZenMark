@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { markdownToEditorHtml, editorJsonToMarkdown } from './markdownCodec';
 import {
+  NODE_HEIGHT,
+  beautifyCanvasLayout,
   computeEdgePath,
   createDefaultCanvasState,
+  getNodeWidth,
   parseMermaidToCanvas,
   serializeCanvasToMermaid,
+  snapNodeToAlignmentGuides,
 } from './diagramCanvasModel';
 import { BUILTIN_PLUGINS, lintMarkdownIssues } from '../plugins/builtinPlugins';
 import { PluginRegistry, compileCustomManifest } from '../plugins/pluginManager';
@@ -111,6 +115,33 @@ test('diagramCanvasModel computes orthogonal right-angle polyline connectors and
   assert.equal(parsed.edgeRouting, 'orthogonal');
   assert.equal(parsed.nodes.length, 5);
   assert.equal(parsed.edges.length, 4);
+
+  // Beautify in TD aligns varying-width parent & child centers so arrows are dead-straight
+  const messyNodes = [
+    { id: 'A', label: '起点', x: 30, y: 20, shape: 'pill' as const, color: '#3B82F6' },
+    { id: 'B', label: '一个非常长的核心处理节点名称', x: 240, y: 110, shape: 'rect' as const, color: '#10B981' },
+    { id: 'C', label: '是否通过?', x: 15, y: 250, shape: 'diamond' as const, color: '#D97706' },
+  ];
+  const chainEdges = [
+    { id: 'E1', from: 'A', to: 'B', label: '', style: 'solid' as const, routing: 'orthogonal' as const },
+    { id: 'E2', from: 'B', to: 'C', label: '', style: 'solid' as const, routing: 'orthogonal' as const },
+  ];
+  const beautifiedTD = beautifyCanvasLayout('TD', messyNodes, chainEdges);
+  const bA = beautifiedTD.find((n) => n.id === 'A')!;
+  const bB = beautifiedTD.find((n) => n.id === 'B')!;
+  const edgeAB = computeEdgePath(
+    { x: bA.x, y: bA.y, width: getNodeWidth(bA.label, bA.shape), height: NODE_HEIGHT },
+    { x: bB.x, y: bB.y, width: getNodeWidth(bB.label, bB.shape), height: NODE_HEIGHT },
+    'orthogonal',
+    'TD'
+  );
+  assert.equal(edgeAB.waypoints.length, 2);
+  assert.equal(edgeAB.waypoints[0].x, edgeAB.waypoints[1].x);
+
+  // Magnetic center snapping aligns dragged node within threshold
+  const snapped = snapNodeToAlignmentGuides(bA, bA.x + 6, bA.y, beautifiedTD, 10);
+  assert.equal(snapped.x, bA.x);
+  assert.ok(snapped.guideX !== null);
 });
 
 test('PluginRegistry starts empty without mock plugins and loads real user-installed manifests cleanly', () => {

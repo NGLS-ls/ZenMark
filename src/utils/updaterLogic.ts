@@ -138,6 +138,11 @@ export function selectReleaseAssets<T extends GithubReleaseAssetLite>(
       exes.find(
         (a) =>
           (lower(a).includes('mojian') || lower(a).includes('zenmark')) &&
+          (lower(a).includes('setup') || lower(a).includes('installer'))
+      ) ||
+      exes.find(
+        (a) =>
+          (lower(a).includes('mojian') || lower(a).includes('zenmark')) &&
           lower(a).includes('portable')
       ) ||
       exes.find((a) => lower(a).includes('mojian') || lower(a).includes('zenmark')) ||

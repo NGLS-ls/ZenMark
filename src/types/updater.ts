@@ -60,10 +60,22 @@ export interface MojianUpdaterBridge {
   onProgress: (callback: (payload: UpdateProgressPayload) => void) => () => void;
 }
 
+export interface OpenedLocalMarkdownFile {
+  filePath: string;
+  name: string;
+  content: string;
+}
+
 export interface MojianDesktopBridge {
   isElectron: boolean;
-  openMarkdownFile: () => Promise<{ filePath: string; name: string; content: string } | null>;
-  saveMarkdownFile: (defaultName: string, content: string) => Promise<boolean>;
+  openMarkdownFile: () => Promise<OpenedLocalMarkdownFile | null>;
+  saveMarkdownFile: (
+    defaultName: string,
+    content: string,
+    filePath?: string
+  ) => Promise<{ saved: boolean; filePath: string | null } | boolean>;
+  consumePendingFiles?: () => Promise<OpenedLocalMarkdownFile[]>;
+  onFileOpened?: (callback: (payload: OpenedLocalMarkdownFile) => void) => () => void;
   updater?: MojianUpdaterBridge;
 }
 

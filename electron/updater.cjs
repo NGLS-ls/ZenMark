@@ -14,6 +14,7 @@ const {
   isAllowedExternalUrl,
   formatErrorChain,
   buildWindowsSwapScript,
+  buildWindowsNsisUpdateScript,
   sanitizeSettingsForRenderer,
 } = require('./updaterCore.cjs');
 
@@ -507,18 +508,26 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
       downloaded_bytes: downloadedBytes,
       total_bytes: totalBytes || downloadedBytes,
       percent: 98,
-      message: '校验通过，正在准备原子替换与自动重启...',
+      message: '校验通过，正在准备安装更新并自动重启...',
     });
 
+    const isNsisInstaller = /setup|installer/i.test(safeAssetName) || !portableExeFile;
     const targetExe = portableExeFile || process.execPath;
     const workDir = path.dirname(targetExe);
     const scriptPath = path.join(updatesDir, 'apply-update.ps1');
-    const scriptBuffer = buildWindowsSwapScript({
-      pid: process.pid,
-      targetExe,
-      stagedExe: stagedExePath,
-      workDir,
-    });
+    const scriptBuffer = isNsisInstaller
+      ? buildWindowsNsisUpdateScript({
+          pid: process.pid,
+          installerExe: stagedExePath,
+          targetExe,
+          workDir,
+        })
+      : buildWindowsSwapScript({
+          pid: process.pid,
+          targetExe,
+          stagedExe: stagedExePath,
+          workDir,
+        });
     fs.writeFileSync(scriptPath, scriptBuffer);
 
     const child = spawn(

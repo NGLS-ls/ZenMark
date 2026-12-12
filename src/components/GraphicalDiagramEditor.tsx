@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import mermaid from 'mermaid';
 import {
   ArrowRight,
   Code2,
@@ -9,6 +8,7 @@ import {
   Link2,
   MousePointer2,
   Plus,
+  Sparkles,
   Trash2,
   X,
   ZoomIn,
@@ -18,17 +18,29 @@ import type { ColorMode, DiagramType } from '../types/editor';
 import { DIAGRAM_TEMPLATES, generatePieFromSlices } from '../utils/diagramTemplates';
 import {
   NODE_COLORS,
+  NODE_HEIGHT,
   autoLayoutNodes,
+  beautifyCanvasLayout,
   computeEdgePath,
   createDefaultCanvasState,
+  getNodeWidth,
   parseMermaidToCanvas,
   serializeCanvasToMermaid,
+  snapNodeToAlignmentGuides,
   type CanvasEdge,
   type CanvasNode,
   type EdgeRouting,
   type EdgeStyle,
   type NodeShape,
 } from '../utils/diagramCanvasModel';
+
+let diagramMermaidPromise: Promise<typeof import('mermaid')> | null = null;
+function loadMermaid() {
+  if (!diagramMermaidPromise) {
+    diagramMermaidPromise = import('mermaid');
+  }
+  return diagramMermaidPromise;
+}
 
 interface GraphicalDiagramEditorProps {
   open: boolean;
@@ -48,17 +60,6 @@ interface SequenceMessageDraft {
 }
 
 let graphPreviewSeq = 0;
-
-function getNodeWidth(label: string, shape: NodeShape): number {
-  const visualWidth = Array.from(label).reduce(
-    (acc, ch) => acc + (ch.charCodeAt(0) > 255 ? 13.5 : 8),
-    0
-  );
-  const base = Math.max(114, Math.min(200, Math.round(visualWidth + 40)));
-  return shape === 'diamond' ? Math.max(134, base + 18) : base;
-}
-
-const NODE_HEIGHT = 54;
 
 export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   open,
@@ -83,9 +84,14 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   const [zoom, setZoom] = useState<number>(1);
   const [dragState, setDragState] = useState<{
     nodeId: string;
+    pointerId: number;
     offsetX: number;
     offsetY: number;
   } | null>(null);
+  const [alignmentGuides, setAlignmentGuides] = useState<{
+    x: number | null;
+    y: number | null;
+  }>({ x: null, y: null });
 
   // Graphical Sequence Builder state
   const [seqActors, setSeqActors] = useState<string[]>(['Windows 桌面端', '云端同步服务', 'Android 移动端']);
@@ -202,15 +208,16 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     if (!open || selectedType === 'flowchart') return;
     let cancelled = false;
 
-    mermaid.initialize({
-      startOnLoad: false,
-      theme: colorMode === 'dark' ? 'dark' : 'neutral',
-      securityLevel: 'strict',
-      fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
-    });
-
     const timer = window.setTimeout(async () => {
       try {
+        const { default: mermaid } = await loadMermaid();
+        if (cancelled) return;
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: colorMode === 'dark' ? 'dark' : 'neutral',
+          securityLevel: 'strict',
+          fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
+        });
         const id = `mojian-graph-preview-${++graphPreviewSeq}`;
         const { svg } = await mermaid.render(id, generatedMermaidCode.trim());
         if (!cancelled) {
@@ -281,28 +288,56 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       return;
     }
 
+    // Prevent mobile touch scroll hijack and lock pointer to SVG canvas for smooth drag
+    e.preventDefault();
+    try {
+      svgRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer
+    }
+
     setSelectedNodeId(node.id);
     setSelectedEdgeId(null);
     const pt = getSvgCoords(e.clientX, e.clientY);
     setDragState({
       nodeId: node.id,
+      pointerId: e.pointerId,
       offsetX: pt.x - node.x,
       offsetY: pt.y - node.y,
     });
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent) => {
-    if (!dragState) return;
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    e.preventDefault();
     const pt = getSvgCoords(e.clientX, e.clientY);
-    const nextX = Math.max(20, Math.round((pt.x - dragState.offsetX) / 10) * 10);
-    const nextY = Math.max(20, Math.round((pt.y - dragState.offsetY) / 10) * 10);
-    setNodes((prev) =>
-      prev.map((n) => (n.id === dragState.nodeId ? { ...n, x: nextX, y: nextY } : n))
-    );
+    const candidateX = Math.max(20, pt.x - dragState.offsetX);
+    const candidateY = Math.max(20, pt.y - dragState.offsetY);
+
+    setNodes((prev) => {
+      const dragged = prev.find((n) => n.id === dragState.nodeId);
+      if (!dragged) return prev;
+      const snapped = snapNodeToAlignmentGuides(dragged, candidateX, candidateY, prev, 10);
+      setAlignmentGuides({ x: snapped.guideX, y: snapped.guideY });
+      return prev.map((n) =>
+        n.id === dragState.nodeId ? { ...n, x: snapped.x, y: snapped.y } : n
+      );
+    });
   };
 
-  const handleCanvasPointerUp = () => {
+  const handleCanvasPointerUp = (e?: React.PointerEvent) => {
+    if (e && dragState && e.pointerId !== dragState.pointerId) return;
+    if (dragState) {
+      try {
+        if (svgRef.current?.hasPointerCapture(dragState.pointerId)) {
+          svgRef.current.releasePointerCapture(dragState.pointerId);
+        }
+      } catch {
+        // Ignore if already released
+      }
+    }
     setDragState(null);
+    setAlignmentGuides({ x: null, y: null });
   };
 
   const handleAddNode = (x?: number, y?: number) => {
@@ -331,6 +366,12 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   const handleAutoLayout = (nextDir: 'LR' | 'TD') => {
     setDirection(nextDir);
     setNodes((prev) => autoLayoutNodes(nextDir, prev, edges));
+  };
+
+  const handleBeautify = () => {
+    setNodes((prev) => beautifyCanvasLayout(direction, prev, edges));
+    setEdges((prev) => prev.map((ed) => ({ ...ed, routing: edgeRouting })));
+    setAlignmentGuides({ x: null, y: null });
   };
 
   const handleExportSvg = () => {
@@ -510,6 +551,20 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
               </button>
               <button
                 type="button"
+                onClick={handleBeautify}
+                title="自动分层、中心对齐节点并拉直连接箭头"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap"
+                style={{
+                  backgroundColor: 'var(--md-bg)',
+                  border: '1px solid var(--md-accent)',
+                  color: 'var(--md-accent)',
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                一键美化
+              </button>
+              <button
+                type="button"
                 onClick={() => handleAutoLayout(direction === 'LR' ? 'TD' : 'LR')}
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md cursor-pointer whitespace-nowrap"
                 style={{
@@ -615,7 +670,12 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                   height={Math.max(520, ...nodes.map((n) => n.y + 160)) * zoom}
                   onPointerMove={handleCanvasPointerMove}
                   onPointerUp={handleCanvasPointerUp}
-                  onPointerLeave={handleCanvasPointerUp}
+                  onPointerCancel={handleCanvasPointerUp}
+                  onPointerLeave={(e) => {
+                    if (e.pointerType === 'mouse' && !svgRef.current?.hasPointerCapture(e.pointerId)) {
+                      handleCanvasPointerUp(e);
+                    }
+                  }}
                   onClick={() => {
                     setSelectedNodeId(null);
                     setSelectedEdgeId(null);
@@ -625,6 +685,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     handleAddNode(Math.round(pt.x - 70), Math.round(pt.y - 27));
                   }}
                   className="block cursor-default"
+                  style={{ touchAction: dragState ? 'none' : 'pan-x pan-y' }}
                 >
                   <defs>
                     <marker
@@ -641,6 +702,34 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                   </defs>
 
                   <g transform={`scale(${zoom})`}>
+                    {/* Magnetic center-line alignment guides while dragging */}
+                    {alignmentGuides.x !== null && (
+                      <line
+                        x1={alignmentGuides.x}
+                        y1={0}
+                        x2={alignmentGuides.x}
+                        y2={Math.max(520, ...nodes.map((n) => n.y + 160))}
+                        stroke="var(--md-accent)"
+                        strokeWidth={1}
+                        strokeDasharray="4 4"
+                        opacity={0.7}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                    )}
+                    {alignmentGuides.y !== null && (
+                      <line
+                        x1={0}
+                        y1={alignmentGuides.y}
+                        x2={Math.max(960, ...nodes.map((n) => n.x + 260))}
+                        y2={alignmentGuides.y}
+                        stroke="var(--md-accent)"
+                        strokeWidth={1}
+                        strokeDasharray="4 4"
+                        opacity={0.7}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                    )}
+
                     {/* Render Edges (Orthogonal Polyline / Straight / Curved) */}
                     {edges.map((edge) => {
                       const fromNode = nodes.find((n) => n.id === edge.from);
@@ -705,6 +794,8 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                           data-node-id={node.id}
                           transform={`translate(${node.x}, ${node.y})`}
                           onPointerDown={(e) => handleNodePointerDown(e, node)}
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ touchAction: 'none' }}
                           className={tool === 'connect' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}
                         >
                           {node.shape === 'diamond' ? (

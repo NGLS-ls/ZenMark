@@ -33,6 +33,13 @@ const electronCore = require('../../electron/updaterCore.cjs') as {
     stagedExe: string;
     workDir: string;
   }) => Buffer;
+  buildWindowsNsisUpdateScript: (opts: {
+    pid: number;
+    installerExe: string;
+    targetExe: string;
+    workDir: string;
+  }) => Buffer;
+  extractMarkdownFileArgs: (argv: string[], isPackaged: boolean) => string[];
   sanitizeSettingsForRenderer: (
     settings: { repo: string; github_token: string },
     meta: { currentVersion: string; platform: string; canSelfUpdate: boolean }
@@ -94,23 +101,29 @@ test('parseSha256ForAsset supports UTF-8 BOM, CRLF, binary * prefix, and case-in
   }
 });
 
-test('selectReleaseAssets matches platform installer and SHA256SUMS accurately', () => {
+test('selectReleaseAssets matches NSIS setup installer, portable fallback, Android APK, and SHA256SUMS', () => {
   const assets = [
-    { name: 'MoJian-Markdown-Android-Release.apk', size: 12_000_000 },
-    { name: 'MoJian-Markdown-Portable-1.2.0.exe', size: 88_000_000 },
+    { name: 'MoJian-Markdown-Android-1.2.0-Release.apk', size: 12_000_000 },
+    { name: 'MoJian-Markdown-Setup-1.2.0.exe', size: 88_000_000 },
     { name: 'SHA256SUMS.txt', size: 256 },
   ];
 
   const win = selectReleaseAssets(assets, 'windows');
-  assert.equal(win.primaryAsset?.name, 'MoJian-Markdown-Portable-1.2.0.exe');
+  assert.equal(win.primaryAsset?.name, 'MoJian-Markdown-Setup-1.2.0.exe');
   assert.equal(win.checksumAsset?.name, 'SHA256SUMS.txt');
 
+  const portableOnly = selectReleaseAssets(
+    [{ name: 'MoJian-Markdown-Portable-1.2.0.exe', size: 88_000_000 }],
+    'windows'
+  );
+  assert.equal(portableOnly.primaryAsset?.name, 'MoJian-Markdown-Portable-1.2.0.exe');
+
   const android = selectReleaseAssets(assets, 'android');
-  assert.equal(android.primaryAsset?.name, 'MoJian-Markdown-Android-Release.apk');
+  assert.equal(android.primaryAsset?.name, 'MoJian-Markdown-Android-1.2.0-Release.apk');
   assert.equal(android.checksumAsset?.name, 'SHA256SUMS.txt');
 
   const winCore = electronCore.selectReleaseAssets(assets, 'windows');
-  assert.equal(winCore.primaryAsset?.name, 'MoJian-Markdown-Portable-1.2.0.exe');
+  assert.equal(winCore.primaryAsset?.name, 'MoJian-Markdown-Setup-1.2.0.exe');
   assert.equal(winCore.checksumAsset?.name, 'SHA256SUMS.txt');
 });
 
@@ -143,6 +156,32 @@ test('buildWindowsSwapScript emits UTF-8 BOM, escapes single quotes and Chinese 
   assert.match(text, /Copy-Item -LiteralPath \$TargetExe -Destination \$BackupExe -Force/);
   assert.match(text, /Copy-Item -LiteralPath \$BackupExe -Destination \$TargetExe -Force/);
   assert.match(text, /Start-Process -FilePath \$TargetExe -WorkingDirectory \$WorkDir/);
+});
+
+test('buildWindowsNsisUpdateScript and extractMarkdownFileArgs handle NSIS silent upgrade and .md file associations', () => {
+  const nsisBuf = electronCore.buildWindowsNsisUpdateScript({
+    pid: 8888,
+    installerExe: "C:\\Users\\O'Brien\\AppData\\Local\\MoJian\\updates\\MoJian-Markdown-Setup-1.2.0.exe",
+    targetExe: "C:\\Users\\O'Brien\\AppData\\Local\\Programs\\MoJian-Markdown\\MoJian-Markdown.exe",
+    workDir: "C:\\Users\\O'Brien\\AppData\\Local\\Programs\\MoJian-Markdown",
+  });
+  assert.deepEqual(nsisBuf.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
+  const nsisText = nsisBuf.subarray(3).toString('utf8');
+  assert.match(nsisText, /\$OldPid = 8888/);
+  assert.match(nsisText, /ArgumentList '\/S' -Wait -PassThru/);
+  assert.match(nsisText, /O''Brien/);
+
+  const extracted = electronCore.extractMarkdownFileArgs(
+    [
+      'C:\\Program Files\\MoJian\\MoJian-Markdown.exe',
+      '--allow-file-access',
+      '"D:\\我的笔记\\小重点.md"',
+      'D:\\docs\\readme.markdown',
+      'D:\\docs\\ignore.png',
+    ],
+    true
+  );
+  assert.deepEqual(extracted, ['D:\\我的笔记\\小重点.md', 'D:\\docs\\readme.markdown']);
 });
 
 test('verifyPeMagicHeader, formatErrorChain, and sanitizeSettingsForRenderer enforce security invariants', () => {

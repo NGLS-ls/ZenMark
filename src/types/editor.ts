@@ -12,6 +12,7 @@ export interface MarkdownDoc {
   tags: string[];
   updatedAt: number;
   createdAt: number;
+  filePath?: string;
 }
 
 export interface CustomThemePalette {
