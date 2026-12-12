@@ -1,0 +1,6 @@
+{
+  "name": "墨简 Markdown",
+  "description": "极简双端（Windows / Android）通用 Markdown 文档处理器，支持实时预览、完整语法与图表绘制、代码高亮、自定义主题、快捷键与云端同步，内置 APK 与便携 EXE 打包工程。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

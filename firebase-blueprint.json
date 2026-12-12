@@ -1,0 +1,155 @@
+{
+  "entities": {
+    "MarkdownDocument": {
+      "title": "MarkdownDocument",
+      "description": "A user-owned Markdown document synced across Android and Windows devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique document identifier matching the Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the document owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Document display title."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 500000,
+          "description": "Raw Markdown source text including GFM, math, and Mermaid code fences."
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Folder or workspace category name."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the document is pinned to the top of the list."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 short topic tags for organizing documents."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on every create and update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "content",
+        "folder",
+        "pinned",
+        "tags",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspacePreferences": {
+      "title": "WorkspacePreferences",
+      "description": "User-owned theme, typography, and custom keyboard shortcut settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the settings owner."
+        },
+        "themeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Active preset or custom theme identifier."
+        },
+        "colorMode": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "description": "Global light or dark color mode."
+        },
+        "customTheme": {
+          "type": "object",
+          "description": "Custom palette hex overrides (bg, surface, text, accent)."
+        },
+        "fontSize": {
+          "type": "number",
+          "description": "Editor and preview base font size in pixels (12 to 24)."
+        },
+        "lineHeight": {
+          "type": "number",
+          "description": "Line height multiplier (1.2 to 2.2)."
+        },
+        "editorFont": {
+          "type": "string",
+          "enum": ["mono", "sans", "serif"],
+          "description": "Editor typography style."
+        },
+        "previewWidth": {
+          "type": "number",
+          "description": "Maximum readable width of preview pane in pixels (600 to 1200)."
+        },
+        "shortcuts": {
+          "type": "object",
+          "description": "Map of action IDs to normalized keyboard shortcut strings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on every create and update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "themeId",
+        "colorMode",
+        "customTheme",
+        "fontSize",
+        "lineHeight",
+        "editorFont",
+        "previewWidth",
+        "shortcuts",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/documents/{docId}": {
+      "schema": { "$ref": "#/entities/MarkdownDocument" },
+      "description": "Private cloud-synced Markdown documents scoped to each authenticated user."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/WorkspacePreferences" },
+      "description": "Private cloud-synced theme and shortcut preferences for each user."
+    }
+  }
+}

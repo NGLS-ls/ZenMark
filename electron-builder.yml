@@ -1,0 +1,18 @@
+appId: com.mojian.markdown
+productName: MoJian-Markdown
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+extraMetadata:
+  main: electron/main.cjs
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+  artifactName: ${productName}-Portable-${version}.${ext}
+portable:
+  unicode: true

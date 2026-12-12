@@ -1,0 +1,657 @@
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useEditor, EditorContent } from '@tiptap/react';
+import StarterKit from '@tiptap/starter-kit';
+import { Table } from '@tiptap/extension-table';
+import TableRow from '@tiptap/extension-table-row';
+import TableCell from '@tiptap/extension-table-cell';
+import TableHeader from '@tiptap/extension-table-header';
+import TaskList from '@tiptap/extension-task-list';
+import TaskItem from '@tiptap/extension-task-item';
+import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
+import Link from '@tiptap/extension-link';
+import Image from '@tiptap/extension-image';
+import Placeholder from '@tiptap/extension-placeholder';
+import Typography from '@tiptap/extension-typography';
+import Highlight from '@tiptap/extension-highlight';
+import { ReactNodeViewRenderer } from '@tiptap/react';
+import { common, createLowlight } from 'lowlight';
+import {
+  Columns3,
+  Plus,
+  Rows3,
+  Trash2,
+  GitBranch,
+  Heading1,
+  Heading2,
+  Code2,
+  Table2,
+  CheckSquare,
+  Quote,
+  Sigma,
+  Sparkles,
+} from 'lucide-react';
+import type { HeadingItem } from '../types/editor';
+import type { MarkdownEditCommand } from '../utils/shortcuts';
+import type { PluginCommandContext, PluginSlashCommand } from '../plugins/pluginApi';
+import { editorJsonToMarkdown, markdownToEditorHtml } from '../utils/markdownCodec';
+import {
+  CodeBlockNodeView,
+  InlineMathExtension,
+  MathBlockExtension,
+  MermaidBlockExtension,
+} from './editor/CustomNodes';
+
+const lowlight = createLowlight(common);
+
+const CustomCodeBlock = CodeBlockLowlight.extend({
+  addNodeView() {
+    return ReactNodeViewRenderer(CodeBlockNodeView);
+  },
+}).configure({
+  lowlight,
+  defaultLanguage: 'typescript',
+});
+
+export interface LiveEditorHandle {
+  runCommand: (cmd: MarkdownEditCommand, payload?: { rows?: number; cols?: number; lang?: string }) => void;
+  insertMarkdown: (snippet: string) => void;
+  insertMermaid: (code: string) => void;
+  openSlashMenu: () => void;
+  jumpToHeading: (heading: HeadingItem) => void;
+  focus: () => void;
+}
+
+export interface ActiveFormatState {
+  h1: boolean;
+  h2: boolean;
+  h3: boolean;
+  bold: boolean;
+  italic: boolean;
+  strike: boolean;
+  code: boolean;
+  codeBlock: boolean;
+  quote: boolean;
+  ul: boolean;
+  ol: boolean;
+  checklist: boolean;
+  inTable: boolean;
+}
+
+interface LiveMarkdownEditorProps {
+  docId: string;
+  markdown: string;
+  onChangeMarkdown: (nextMarkdown: string) => void;
+  onOpenDiagramBuilder: () => void;
+  onActiveFormatChange?: (state: ActiveFormatState) => void;
+  pluginSlashCommands: PluginSlashCommand[];
+  pluginContext: PluginCommandContext;
+}
+
+interface BuiltinSlashItem {
+  id: string;
+  title: string;
+  description: string;
+  keywords: string[];
+  category: '基础排版' | '图表与公式' | '插件扩展';
+  icon: React.ReactNode;
+  run: () => void;
+}
+
+export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEditorProps>(
+  function LiveMarkdownEditor(
+    {
+      docId,
+      markdown,
+      onChangeMarkdown,
+      onOpenDiagramBuilder,
+      onActiveFormatChange,
+      pluginSlashCommands,
+      pluginContext,
+    },
+    ref
+  ) {
+    const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+    const lastEmittedMarkdownRef = useRef<string>(markdown);
+    const lastDocIdRef = useRef<string>(docId);
+
+    // Slash Command Palette state
+    const [slashOpen, setSlashOpen] = useState(false);
+    const [slashQuery, setSlashQuery] = useState('');
+    const [slashIndex, setSlashIndex] = useState(0);
+    const [inTable, setInTable] = useState(false);
+
+    const emitFormatState = useCallback(
+      (ed: ReturnType<typeof useEditor>) => {
+        if (!ed) return;
+        const nextTable = ed.isActive('table');
+        setInTable(nextTable);
+        onActiveFormatChange?.({
+          h1: ed.isActive('heading', { level: 1 }),
+          h2: ed.isActive('heading', { level: 2 }),
+          h3: ed.isActive('heading', { level: 3 }),
+          bold: ed.isActive('bold'),
+          italic: ed.isActive('italic'),
+          strike: ed.isActive('strike'),
+          code: ed.isActive('code'),
+          codeBlock: ed.isActive('codeBlock'),
+          quote: ed.isActive('blockquote'),
+          ul: ed.isActive('bulletList'),
+          ol: ed.isActive('orderedList'),
+          checklist: ed.isActive('taskList'),
+          inTable: nextTable,
+        });
+      },
+      [onActiveFormatChange]
+    );
+
+    const editor = useEditor({
+      extensions: [
+        StarterKit.configure({
+          codeBlock: false,
+          link: false,
+          heading: { levels: [1, 2, 3, 4, 5, 6] },
+        }),
+        CustomCodeBlock,
+        Table.configure({ resizable: true }),
+        TableRow,
+        TableHeader,
+        TableCell,
+        TaskList,
+        TaskItem.configure({ nested: true }),
+        Link.configure({
+          openOnClick: false,
+          autolink: true,
+          HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' },
+        }),
+        Image.configure({ inline: false }),
+        Highlight,
+        Typography,
+        Placeholder.configure({
+          placeholder: '直接输入 Markdown（如 # 标题、**加粗**、```代码块、- [ ] 待办），或输入 / 唤起命令与插件菜单...',
+        }),
+        MermaidBlockExtension,
+        MathBlockExtension,
+        InlineMathExtension,
+      ],
+      content: markdownToEditorHtml(markdown),
+      editorProps: {
+        attributes: {
+          class: 'md-live-editor focus:outline-none',
+          'aria-label': '所见即所得 Markdown 编辑器',
+          spellcheck: 'false',
+        },
+        handleKeyDown: (_view, event) => {
+          if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            // Open slash palette when '/' is pressed at start of line or after whitespace
+            const { $from } = editor?.state.selection || {};
+            if ($from) {
+              const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc');
+              if (textBefore.trim() === '' || textBefore.endsWith(' ')) {
+                window.setTimeout(() => {
+                  setSlashQuery('');
+                  setSlashIndex(0);
+                  setSlashOpen(true);
+                }, 0);
+              }
+            }
+          }
+          return false;
+        },
+      },
+      onUpdate: ({ editor: ed }) => {
+        const nextMd = editorJsonToMarkdown(ed.getJSON());
+        lastEmittedMarkdownRef.current = nextMd;
+        onChangeMarkdown(nextMd);
+        emitFormatState(ed);
+      },
+      onSelectionUpdate: ({ editor: ed }) => {
+        emitFormatState(ed);
+      },
+    });
+
+    // Sync external document changes (switching documents, cloud sync merge, lint auto-fix, Find & Replace)
+    useEffect(() => {
+      if (!editor) return;
+      const docChanged = lastDocIdRef.current !== docId;
+      const externalTextChanged = markdown !== lastEmittedMarkdownRef.current;
+
+      if (docChanged || externalTextChanged) {
+        lastDocIdRef.current = docId;
+        lastEmittedMarkdownRef.current = markdown;
+        editor.commands.setContent(markdownToEditorHtml(markdown), { emitUpdate: false });
+        emitFormatState(editor);
+      }
+    }, [docId, markdown, editor, emitFormatState]);
+
+    const removeTrailingSlashTrigger = useCallback(() => {
+      if (!editor) return;
+      const { from } = editor.state.selection;
+      if (from > 1) {
+        const charBefore = editor.state.doc.textBetween(from - 1, from);
+        if (charBefore === '/') {
+          editor.chain().focus().deleteRange({ from: from - 1, to: from }).run();
+        }
+      }
+    }, [editor]);
+
+    const insertMarkdownAtCursor = useCallback(
+      (snippet: string) => {
+        if (!editor) return;
+        const html = markdownToEditorHtml(snippet);
+        editor.chain().focus().insertContent(html).run();
+      },
+      [editor]
+    );
+
+    const runCommand = useCallback(
+      (
+        cmd: MarkdownEditCommand,
+        payload?: { rows?: number; cols?: number; lang?: string }
+      ) => {
+        if (!editor) return;
+        const chain = editor.chain().focus();
+        switch (cmd) {
+          case 'h1':
+            chain.toggleHeading({ level: 1 }).run();
+            break;
+          case 'h2':
+            chain.toggleHeading({ level: 2 }).run();
+            break;
+          case 'h3':
+            chain.toggleHeading({ level: 3 }).run();
+            break;
+          case 'bold':
+            chain.toggleBold().run();
+            break;
+          case 'italic':
+            chain.toggleItalic().run();
+            break;
+          case 'strikethrough':
+            chain.toggleStrike().run();
+            break;
+          case 'inlineCode':
+            chain.toggleCode().run();
+            break;
+          case 'codeBlock':
+            chain.toggleCodeBlock({ language: payload?.lang || 'typescript' }).run();
+            break;
+          case 'quote':
+            chain.toggleBlockquote().run();
+            break;
+          case 'ul':
+            chain.toggleBulletList().run();
+            break;
+          case 'ol':
+            chain.toggleOrderedList().run();
+            break;
+          case 'checklist':
+            chain.toggleTaskList().run();
+            break;
+          case 'link': {
+            const existing = editor.getAttributes('link').href as string | undefined;
+            if (existing) {
+              chain.unsetLink().run();
+            } else {
+              chain
+                .extendMarkRange('link')
+                .setLink({ href: 'https://example.com' })
+                .run();
+            }
+            break;
+          }
+          case 'image':
+            chain.setImage({ src: '/icon.svg', alt: '插图' }).run();
+            break;
+          case 'hr':
+            chain.setHorizontalRule().run();
+            break;
+          case 'mathInline':
+          case 'mathBlock':
+            chain
+              .insertContent({
+                type: 'mathBlock',
+                attrs: { tex: 'f(x) = \\int_{-\\infty}^{\\infty} \\hat{f}(\\xi) e^{2\\pi i \\xi x} d\\xi' },
+              })
+              .run();
+            break;
+          case 'table':
+            chain
+              .insertTable({
+                rows: payload?.rows || 3,
+                cols: payload?.cols || 3,
+                withHeaderRow: true,
+              })
+              .run();
+            break;
+        }
+      },
+      [editor]
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        runCommand,
+        insertMarkdown: insertMarkdownAtCursor,
+        insertMermaid: (code: string) => {
+          if (!editor) return;
+          editor
+            .chain()
+            .focus()
+            .insertContent({ type: 'mermaidBlock', attrs: { code } })
+            .run();
+        },
+        openSlashMenu: () => {
+          setSlashQuery('');
+          setSlashIndex(0);
+          setSlashOpen(true);
+        },
+        jumpToHeading: (heading: HeadingItem) => {
+          const container = scrollContainerRef.current;
+          if (!container) return;
+          const allHeadings = Array.from(container.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+          const match = allHeadings.find(
+            (el) => (el.textContent || '').trim() === heading.text.trim()
+          );
+          if (match) {
+            match.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        },
+        focus: () => {
+          editor?.commands.focus();
+        },
+      }),
+      [editor, runCommand, insertMarkdownAtCursor]
+    );
+
+    // Combined Built-in + Plugin Slash Commands
+    const allSlashItems = useMemo<BuiltinSlashItem[]>(() => {
+      const builtins: BuiltinSlashItem[] = [
+        {
+          id: 'slash-h1',
+          title: '一级标题 (H1)',
+          description: '大号章节标题',
+          keywords: ['h1', 'heading', '标题', '一级'],
+          category: '基础排版',
+          icon: <Heading1 className="w-4 h-4" />,
+          run: () => runCommand('h1'),
+        },
+        {
+          id: 'slash-h2',
+          title: '二级标题 (H2)',
+          description: '小节标题，自动收录至大纲',
+          keywords: ['h2', 'heading', '标题', '二级'],
+          category: '基础排版',
+          icon: <Heading2 className="w-4 h-4" />,
+          run: () => runCommand('h2'),
+        },
+        {
+          id: 'slash-table',
+          title: '可编辑交互表格',
+          description: '插入 3×3 表格，支持直接单元格编辑与增删行列',
+          keywords: ['table', 'grid', '表格'],
+          category: '基础排版',
+          icon: <Table2 className="w-4 h-4" />,
+          run: () => runCommand('table', { rows: 3, cols: 3 }),
+        },
+        {
+          id: 'slash-code',
+          title: '语法高亮代码块',
+          description: '支持 15+ 编程语言切换与实时高亮',
+          keywords: ['code', 'snippet', '代码', '代码块'],
+          category: '基础排版',
+          icon: <Code2 className="w-4 h-4" />,
+          run: () => runCommand('codeBlock'),
+        },
+        {
+          id: 'slash-checklist',
+          title: '任务待办清单',
+          description: '可直接勾选完成的复选框列表',
+          keywords: ['todo', 'task', '待办', '任务', '清单'],
+          category: '基础排版',
+          icon: <CheckSquare className="w-4 h-4" />,
+          run: () => runCommand('checklist'),
+        },
+        {
+          id: 'slash-quote',
+          title: '引用块',
+          description: '突出重点摘录与说明文字',
+          keywords: ['quote', '引用'],
+          category: '基础排版',
+          icon: <Quote className="w-4 h-4" />,
+          run: () => runCommand('quote'),
+        },
+        {
+          id: 'slash-diagram',
+          title: '可视化图形图表编辑器',
+          description: '打开拖拽画布绘制流程图、时序图、思维导图等',
+          keywords: ['diagram', 'mermaid', 'chart', '图表', '流程图', '时序图'],
+          category: '图表与公式',
+          icon: <GitBranch className="w-4 h-4" />,
+          run: () => onOpenDiagramBuilder(),
+        },
+        {
+          id: 'slash-math',
+          title: 'LaTeX 数学公式块',
+          description: '插入 KaTeX 渲染公式，点击即可行内编辑',
+          keywords: ['math', 'katex', 'latex', '公式', '数学'],
+          category: '图表与公式',
+          icon: <Sigma className="w-4 h-4" />,
+          run: () => runCommand('mathBlock'),
+        },
+      ];
+
+      const pluginItems: BuiltinSlashItem[] = pluginSlashCommands.map((cmd) => ({
+        id: cmd.id,
+        title: cmd.title,
+        description: cmd.description,
+        keywords: cmd.keywords,
+        category: cmd.category,
+        icon: <Sparkles className="w-4 h-4" />,
+        run: () => cmd.run(pluginContext),
+      }));
+
+      return [...builtins, ...pluginItems];
+    }, [runCommand, onOpenDiagramBuilder, pluginSlashCommands, pluginContext]);
+
+    const filteredSlashItems = useMemo(() => {
+      const q = slashQuery.trim().toLowerCase();
+      if (!q) return allSlashItems;
+      return allSlashItems.filter(
+        (item) =>
+          item.title.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q) ||
+          item.keywords.some((k) => k.toLowerCase().includes(q))
+      );
+    }, [allSlashItems, slashQuery]);
+
+    const executeSlashItem = (item: BuiltinSlashItem) => {
+      setSlashOpen(false);
+      removeTrailingSlashTrigger();
+      item.run();
+    };
+
+    return (
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+        {/* Contextual Table Editing Bar — appears cleanly whenever cursor is inside a table */}
+        {inTable && editor && (
+          <div
+            role="toolbar"
+            aria-label="表格快捷编辑栏"
+            className="flex items-center gap-1.5 px-4 py-1.5 text-xs overflow-x-auto shrink-0 no-print"
+            style={{
+              backgroundColor: 'var(--md-surface)',
+              borderBottom: '1px solid var(--md-border)',
+            }}
+          >
+            <span className="font-medium mr-1 whitespace-nowrap" style={{ color: 'var(--md-muted)' }}>
+              表格操作：
+            </span>
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().addRowAfter().run()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              <Rows3 className="w-3.5 h-3.5" />
+              下方插行
+            </button>
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().addColumnAfter().run()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              <Columns3 className="w-3.5 h-3.5" />
+              右侧插列
+            </button>
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().deleteRow().run()}
+              className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              删除当前行
+            </button>
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().deleteColumn().run()}
+              className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              删除当前列
+            </button>
+            <button
+              type="button"
+              onClick={() => editor.chain().focus().deleteTable().run()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-red-600 dark:text-red-400 cursor-pointer whitespace-nowrap ml-auto"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              删除表格
+            </button>
+          </div>
+        )}
+
+        {/* Unified Full-Canvas Live WYSIWYG Markdown Document */}
+        <div
+          ref={scrollContainerRef}
+          data-testid="live-markdown-editor-canvas"
+          onClick={(e) => {
+            if (e.target === scrollContainerRef.current) {
+              editor?.commands.focus('end');
+            }
+          }}
+          className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 pb-24 md:pb-16 cursor-text"
+          style={{ backgroundColor: 'var(--md-bg)' }}
+        >
+          <div className="md-preview-prose">
+            <EditorContent editor={editor} />
+          </div>
+        </div>
+
+        {/* Slash Command / Plugin Palette Modal */}
+        {slashOpen && (
+          <div
+            role="dialog"
+            aria-label="斜杠命令与插件菜单"
+            className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4 bg-black/25"
+            onClick={() => setSlashOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl shadow-2xl overflow-hidden"
+              style={{
+                backgroundColor: 'var(--md-bg)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-text)',
+              }}
+            >
+              <div
+                className="px-3.5 py-2.5 flex items-center gap-2"
+                style={{ borderBottom: '1px solid var(--md-border)' }}
+              >
+                <Plus className="w-4 h-4 shrink-0" style={{ color: 'var(--md-accent)' }} />
+                <input
+                  type="text"
+                  autoFocus
+                  value={slashQuery}
+                  onChange={(e) => {
+                    setSlashQuery(e.target.value);
+                    setSlashIndex(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setSlashOpen(false);
+                      editor?.commands.focus();
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setSlashIndex((i) => Math.min(filteredSlashItems.length - 1, i + 1));
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setSlashIndex((i) => Math.max(0, i - 1));
+                    } else if (e.key === 'Enter' && filteredSlashItems[slashIndex]) {
+                      e.preventDefault();
+                      executeSlashItem(filteredSlashItems[slashIndex]);
+                    }
+                  }}
+                  placeholder="搜索 Markdown 模块或插件命令（如 表格、图表、目录、会议）..."
+                  aria-label="筛选命令"
+                  className="flex-1 bg-transparent text-xs outline-none"
+                />
+              </div>
+
+              <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
+                {filteredSlashItems.length === 0 ? (
+                  <div className="py-6 text-center text-xs" style={{ color: 'var(--md-muted)' }}>
+                    没有匹配的命令或插件指令
+                  </div>
+                ) : (
+                  filteredSlashItems.map((item, idx) => {
+                    const active = idx === slashIndex;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onMouseEnter={() => setSlashIndex(idx)}
+                        onClick={() => executeSlashItem(item)}
+                        className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-left transition-colors cursor-pointer"
+                        style={{
+                          backgroundColor: active ? 'var(--md-surface)' : 'transparent',
+                        }}
+                      >
+                        <span
+                          className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: 'var(--md-surface-alt)',
+                            color: item.category === '插件扩展' ? 'var(--md-accent)' : 'var(--md-text)',
+                          }}
+                        >
+                          {item.icon}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium truncate">{item.title}</div>
+                          <div className="text-[11px] truncate" style={{ color: 'var(--md-muted)' }}>
+                            {item.category} · {item.description}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+);

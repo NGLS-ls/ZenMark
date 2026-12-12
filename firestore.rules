@@ -1,0 +1,190 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default-deny all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Pillar 2 & 5: Validation Blueprint for MarkdownDocument
+    function isValidDocument(data, userId, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'content', 'folder', 'pinned', 'tags', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'content', 'folder', 'pinned', 'tags', 'createdAt', 'updatedAt'
+        ])
+        && isValidDocId(data.id)
+        && data.id == docId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.content is string && data.content.size() <= 500000
+        && data.folder is string && data.folder.size() >= 1 && data.folder.size() <= 48
+        && data.pinned is bool
+        && data.tags is list && data.tags.size() <= 10
+        && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() >= 1 && data.tags[0].size() <= 32))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Pillar 2: Validation Blueprint for WorkspacePreferences
+    function isValidCustomTheme(theme) {
+      return theme is map
+        && theme.keys().hasAll(['bg', 'surface', 'text', 'accent'])
+        && theme.keys().hasOnly(['bg', 'surface', 'text', 'accent'])
+        && theme.bg is string && theme.bg.size() >= 4 && theme.bg.size() <= 16
+        && theme.surface is string && theme.surface.size() >= 4 && theme.surface.size() <= 16
+        && theme.text is string && theme.text.size() >= 4 && theme.text.size() <= 16
+        && theme.accent is string && theme.accent.size() >= 4 && theme.accent.size() <= 16;
+    }
+
+    function isValidPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'themeId', 'colorMode', 'customTheme', 'fontSize',
+          'lineHeight', 'editorFont', 'previewWidth', 'shortcuts', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'themeId', 'colorMode', 'customTheme', 'fontSize',
+          'lineHeight', 'editorFont', 'previewWidth', 'shortcuts', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.themeId is string && data.themeId.size() >= 1 && data.themeId.size() <= 32
+        && data.themeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.colorMode is string && (data.colorMode == 'light' || data.colorMode == 'dark')
+        && isValidCustomTheme(data.customTheme)
+        && data.fontSize is number && data.fontSize >= 12 && data.fontSize <= 24
+        && data.lineHeight is number && data.lineHeight >= 1.2 && data.lineHeight <= 2.2
+        && data.editorFont is string && (data.editorFont == 'mono' || data.editorFont == 'sans' || data.editorFont == 'serif')
+        && data.previewWidth is number && data.previewWidth >= 600 && data.previewWidth <= 1200
+        && data.shortcuts is map && data.shortcuts.keys().size() <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection: /users/{userId}/documents/{docId}
+    match /users/{userId}/documents/{docId} {
+      // Pillar 3 & 8: Explicit owner + resource.data validation (allow checking non-existent own doc)
+      allow get: if isValidId(userId) && isValidDocId(docId)
+        && isOwner(userId)
+        && (resource == null || resource.data.ownerId == request.auth.uid);
+
+      allow list: if isValidId(userId)
+        && isOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidDocId(docId)
+        && isValidDocument(incoming(), userId, docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Action-Based Update Pattern with Validation Helper First & Immutability Guards
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidDocId(docId)
+        && isValidDocument(incoming(), userId, docId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit content / title / folder / tags
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'folder', 'tags', 'updatedAt'])
+          ||
+          // Action: Toggle pin status
+          incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt'])
+          ||
+          // Action: Full document sync (all mutable fields)
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'folder', 'pinned', 'tags', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidDocId(docId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // Collection: /users/{userId}/preferences/{prefId}
+    match /users/{userId}/preferences/{prefId} {
+      allow get: if isValidId(userId)
+        && prefId == 'workspace'
+        && isOwner(userId)
+        && (resource == null || resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && prefId == 'workspace'
+        && isValidPreferences(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && prefId == 'workspace'
+        && isValidPreferences(incoming(), userId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update theme / typography
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'themeId', 'colorMode', 'customTheme', 'fontSize', 'lineHeight', 'editorFont', 'previewWidth', 'updatedAt'
+          ])
+          ||
+          // Action: Update shortcuts
+          incoming().diff(existing()).affectedKeys().hasOnly(['shortcuts', 'updatedAt'])
+          ||
+          // Action: Sync all workspace preferences
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'themeId', 'colorMode', 'customTheme', 'fontSize', 'lineHeight', 'editorFont', 'previewWidth', 'shortcuts', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && prefId == 'workspace'
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

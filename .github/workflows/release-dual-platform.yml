@@ -1,0 +1,138 @@
+name: CD — Release Android APK & Windows Portable EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag label (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0-preview'
+
+permissions:
+  contents: write
+
+jobs:
+  quality-gate:
+    name: Quality & Security Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsx --test src/**/*.test.ts firestore.rules.test.ts
+      - run: npx eslint firestore.rules
+
+  build-windows-portable-exe:
+    name: Build Windows Portable EXE
+    needs: quality-gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build web assets
+        run: npm run build
+      - name: Package Windows Portable EXE (No-Install)
+        run: npx --yes electron-builder --win portable --config electron-builder.yml
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          Get-ChildItem release\*.exe | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File -Append -Encoding utf8 release\SHA256SUMS-win.txt
+          }
+      - name: Upload Windows Portable EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoJian-Windows-Portable-EXE
+          path: |
+            release/*.exe
+            release/SHA256SUMS-win.txt
+
+  build-android-apk:
+    name: Build Android APK
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install dependencies & build web bundle
+        run: |
+          npm ci
+          npm run build
+      - name: Sync Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap add android
+          npx cap sync android
+      - name: Build signed Release APK or Debug APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p release-apk
+          cd android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+            cp app/build/outputs/apk/release/*.apk ../release-apk/MoJian-Markdown-Android-Release.apk
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/*.apk ../release-apk/MoJian-Markdown-Android-Debug.apk
+          fi
+          cd ../release-apk
+          sha256sum *.apk > SHA256SUMS-android.txt
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoJian-Android-APK
+          path: |
+            release-apk/*.apk
+            release-apk/SHA256SUMS-android.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows-portable-exe, build-android-apk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Combine checksums
+        run: |
+          mkdir -p dist-release
+          find artifacts -type f \( -name "*.exe" -o -name "*.apk" \) -exec cp {} dist-release/ \;
+          cat artifacts/*/SHA256SUMS-*.txt > dist-release/SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*
