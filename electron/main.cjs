@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const {
@@ -156,6 +156,18 @@ ipcMain.handle('dialog:saveMarkdown', async (_event, { defaultName, content, fil
   if (result.canceled || !result.filePath) return { saved: false, filePath: null };
   fs.writeFileSync(result.filePath, content, 'utf8');
   return { saved: true, filePath: result.filePath };
+});
+
+ipcMain.handle('shell:showItemInFolder', async (_event, rawPath) => {
+  if (!rawPath || typeof rawPath !== 'string') return false;
+  try {
+    const resolved = path.resolve(rawPath);
+    if (!fs.existsSync(resolved)) return false;
+    shell.showItemInFolder(resolved);
+    return true;
+  } catch {
+    return false;
+  }
 });
 
 // ==================== GitHub Online Updater IPC ====================

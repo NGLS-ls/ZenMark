@@ -74,6 +74,7 @@ export interface MojianDesktopBridge {
     content: string,
     filePath?: string
   ) => Promise<{ saved: boolean; filePath: string | null } | boolean>;
+  showItemInFolder?: (filePath: string) => Promise<boolean>;
   consumePendingFiles?: () => Promise<OpenedLocalMarkdownFile[]>;
   onFileOpened?: (callback: (payload: OpenedLocalMarkdownFile) => void) => () => void;
   updater?: MojianUpdaterBridge;

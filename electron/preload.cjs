@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('mojianDesktop', {
   openMarkdownFile: () => ipcRenderer.invoke('dialog:openMarkdown'),
   saveMarkdownFile: (defaultName, content, filePath) =>
     ipcRenderer.invoke('dialog:saveMarkdown', { defaultName, content, filePath }),
+  showItemInFolder: (filePath) => ipcRenderer.invoke('shell:showItemInFolder', filePath),
   consumePendingFiles: () => ipcRenderer.invoke('file:consumePending'),
   onFileOpened: (callback) => {
     if (typeof callback !== 'function') return () => {};

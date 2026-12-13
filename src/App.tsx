@@ -186,6 +186,7 @@ export default function App() {
   const [mobileExportSheetOpen, setMobileExportSheetOpen] = useState<boolean>(false);
   const [focusMode, setFocusMode] = useState<boolean>(false);
   const [showFindReplace, setShowFindReplace] = useState<boolean>(false);
+  const [findInitialQuery, setFindInitialQuery] = useState<string>('');
   const [rawDrawerOpen, setRawDrawerOpen] = useState<boolean>(false);
   const [activeFormat, setActiveFormat] = useState<ActiveFormatState | undefined>(undefined);
   const [toastMsg, setToastMsg] = useState<string>('');
@@ -510,6 +511,58 @@ export default function App() {
     [scheduleDocCloudSave]
   );
 
+  const handleRenameDoc = useCallback(
+    (id: string, nextTitle: string) => {
+      const cleaned = nextTitle.trim();
+      if (!cleaned) return;
+      const now = Date.now();
+      setDocs((prev) =>
+        prev.map((d) => {
+          if (d.id !== id) return d;
+          const updated = { ...d, title: cleaned, updatedAt: now };
+          scheduleDocCloudSave(updated);
+          return updated;
+        })
+      );
+      showToast(`已重命名为「${cleaned}」`);
+    },
+    [scheduleDocCloudSave, showToast]
+  );
+
+  const handleMoveDocToFolder = useCallback(
+    (id: string, nextFolder: string) => {
+      const cleaned = nextFolder.trim();
+      if (!cleaned) return;
+      const now = Date.now();
+      setDocs((prev) =>
+        prev.map((d) => {
+          if (d.id !== id) return d;
+          const updated = { ...d, folder: cleaned, updatedAt: now };
+          scheduleDocCloudSave(updated);
+          return updated;
+        })
+      );
+      showToast(`已移动至「${cleaned}」`);
+    },
+    [scheduleDocCloudSave, showToast]
+  );
+
+  const handleFindTextFromEditor = useCallback((query: string) => {
+    setFindInitialQuery(query);
+    setShowFindReplace(true);
+  }, []);
+
+  const handleRevealInExplorer = useCallback(
+    async (filePath: string) => {
+      if (!window.mojianDesktop?.showItemInFolder) return;
+      const ok = await window.mojianDesktop.showItemInFolder(filePath);
+      if (!ok) {
+        showToast('本地文件已移动或不存在');
+      }
+    },
+    [showToast]
+  );
+
   // Plugin Ecosystem Handlers (Zero Mock Data)
   const handleTogglePlugin = useCallback(
     (pluginId: string, enabled: boolean) => {
@@ -706,44 +759,86 @@ export default function App() {
     e.target.value = '';
   };
 
-  const handleExportMd = useCallback(async () => {
-    const baseName = (activeDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_');
-    const filename = `${baseName}.md`;
-    const finalMd = pluginRegistry.runExportTransforms(activeDoc.content);
-    if (window.mojianDesktop?.saveMarkdownFile) {
-      const res = await window.mojianDesktop.saveMarkdownFile(baseName, finalMd);
-      const saved = typeof res === 'boolean' ? res : res?.saved;
-      if (saved) {
-        showToast(`已导出 ${filename}`);
+  const exportDocAsMd = useCallback(
+    async (targetDoc: MarkdownDoc) => {
+      const baseName = (targetDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_');
+      const filename = `${baseName}.md`;
+      const finalMd = pluginRegistry.runExportTransforms(targetDoc.content);
+      if (window.mojianDesktop?.saveMarkdownFile) {
+        const res = await window.mojianDesktop.saveMarkdownFile(baseName, finalMd);
+        const saved = typeof res === 'boolean' ? res : res?.saved;
+        if (saved) {
+          showToast(`已导出 ${filename}`);
+        }
+        return;
       }
-      return;
-    }
-    triggerFileDownload(filename, finalMd, 'text/markdown;charset=utf-8');
-    setMobileExportSheetOpen(false);
-    showToast(`已导出 ${filename}`);
-  }, [activeDoc, pluginRegistry, showToast]);
+      triggerFileDownload(filename, finalMd, 'text/markdown;charset=utf-8');
+      setMobileExportSheetOpen(false);
+      showToast(`已导出 ${filename}`);
+    },
+    [pluginRegistry, showToast]
+  );
+
+  const exportDocAsHtml = useCallback(
+    async (targetDoc: MarkdownDoc) => {
+      const filename = `${(targetDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_')}.html`;
+      const finalMd = pluginRegistry.runExportTransforms(targetDoc.content);
+      const { renderMarkdownToHtml, buildStandaloneHtmlDocument } = await import(
+        './utils/markdownEngine'
+      );
+      const bodyHtml = renderMarkdownToHtml(finalMd);
+      const fullHtml = buildStandaloneHtmlDocument(
+        targetDoc.title || '墨简文档',
+        bodyHtml,
+        resolvedTheme.mode === 'dark'
+      );
+      triggerFileDownload(filename, fullHtml, 'text/html;charset=utf-8');
+      setMobileExportSheetOpen(false);
+      showToast(`已导出 ${filename}`);
+    },
+    [pluginRegistry, resolvedTheme.mode, showToast]
+  );
+
+  const handleExportMd = useCallback(async () => {
+    await exportDocAsMd(activeDoc);
+  }, [activeDoc, exportDocAsMd]);
 
   const handleExportHtml = useCallback(async () => {
-    const filename = `${(activeDoc.title || 'document').replace(/[\\/:*?"<>|]/g, '_')}.html`;
-    const finalMd = pluginRegistry.runExportTransforms(activeDoc.content);
-    const { renderMarkdownToHtml, buildStandaloneHtmlDocument } = await import(
-      './utils/markdownEngine'
-    );
-    const bodyHtml = renderMarkdownToHtml(finalMd);
-    const fullHtml = buildStandaloneHtmlDocument(
-      activeDoc.title || '墨简文档',
-      bodyHtml,
-      resolvedTheme.mode === 'dark'
-    );
-    triggerFileDownload(filename, fullHtml, 'text/html;charset=utf-8');
-    setMobileExportSheetOpen(false);
-    showToast(`已导出 ${filename}`);
-  }, [activeDoc, pluginRegistry, resolvedTheme.mode, showToast]);
+    await exportDocAsHtml(activeDoc);
+  }, [activeDoc, exportDocAsHtml]);
 
   const handlePrintPdf = useCallback(() => {
     setMobileExportSheetOpen(false);
     window.setTimeout(() => window.print(), 120);
   }, []);
+
+  const handleExportDocByIdMd = useCallback(
+    (id: string) => {
+      const target = docs.find((d) => d.id === id);
+      if (target) void exportDocAsMd(target);
+    },
+    [docs, exportDocAsMd]
+  );
+
+  const handleExportDocByIdHtml = useCallback(
+    (id: string) => {
+      const target = docs.find((d) => d.id === id);
+      if (target) void exportDocAsHtml(target);
+    },
+    [docs, exportDocAsHtml]
+  );
+
+  const handlePrintDocByIdPdf = useCallback(
+    (id: string) => {
+      if (id !== activeDocId) {
+        setActiveDocId(id);
+        window.setTimeout(() => window.print(), 240);
+      } else {
+        handlePrintPdf();
+      }
+    },
+    [activeDocId, handlePrintPdf]
+  );
 
   // Auth & manual sync
   const handleSignIn = async () => {
@@ -964,6 +1059,12 @@ export default function App() {
       <div
         onDragOver={(e) => e.preventDefault()}
         onDrop={handleDropFile}
+        onContextMenu={(e) => {
+          if (isMobile) return;
+          const tag = (e.target as HTMLElement | null)?.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+          e.preventDefault();
+        }}
         className="h-screen w-screen flex flex-col overflow-hidden"
         style={{ backgroundColor: 'var(--md-bg)', color: 'var(--md-text)' }}
       >
@@ -1414,6 +1515,16 @@ export default function App() {
                     onDuplicateDoc={handleDuplicateDoc}
                     onDeleteDoc={handleDeleteDoc}
                     onTogglePin={handleTogglePin}
+                    onRenameDoc={handleRenameDoc}
+                    onMoveDocToFolder={handleMoveDocToFolder}
+                    onExportDocMd={handleExportDocByIdMd}
+                    onExportDocHtml={handleExportDocByIdHtml}
+                    onPrintDocPdf={handlePrintDocByIdPdf}
+                    onRevealInExplorer={
+                      window.mojianDesktop?.showItemInFolder
+                        ? (fp) => void handleRevealInExplorer(fp)
+                        : undefined
+                    }
                     onImportFile={() => void handleTriggerImport()}
                     onJumpToHeading={handleJumpToHeading}
                   />
@@ -1441,8 +1552,12 @@ export default function App() {
                 {showFindReplace && (
                   <FindReplaceBar
                     content={activeDoc.content}
+                    initialQuery={findInitialQuery}
                     onReplaceAll={(next) => updateActiveDoc({ content: next })}
-                    onClose={() => setShowFindReplace(false)}
+                    onClose={() => {
+                      setShowFindReplace(false);
+                      setFindInitialQuery('');
+                    }}
                   />
                 )}
 
@@ -1453,6 +1568,8 @@ export default function App() {
                     markdown={activeDoc.content}
                     onChangeMarkdown={(nextMd) => updateActiveDoc({ content: nextMd })}
                     onOpenDiagramBuilder={() => setDiagramSession({ open: true })}
+                    onFindText={handleFindTextFromEditor}
+                    onNotify={showToast}
                     onActiveFormatChange={setActiveFormat}
                     pluginSlashCommands={pluginSlashCommands}
                     pluginContext={pluginContext}

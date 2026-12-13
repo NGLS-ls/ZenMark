@@ -1,20 +1,28 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Replace, X } from 'lucide-react';
 
 interface FindReplaceBarProps {
   content: string;
+  initialQuery?: string;
   onReplaceAll: (nextContent: string) => void;
   onClose: () => void;
 }
 
 export const FindReplaceBar: React.FC<FindReplaceBarProps> = ({
   content,
+  initialQuery = '',
   onReplaceAll,
   onClose,
 }) => {
-  const [findText, setFindText] = useState('');
+  const [findText, setFindText] = useState(initialQuery);
   const [replaceText, setReplaceText] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
+
+  useEffect(() => {
+    if (initialQuery) {
+      setFindText(initialQuery);
+    }
+  }, [initialQuery]);
 
   const matchCount = useMemo(() => {
     if (!findText) return 0;

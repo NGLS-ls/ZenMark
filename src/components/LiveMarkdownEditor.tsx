@@ -24,24 +24,50 @@ import Highlight from '@tiptap/extension-highlight';
 import { ReactNodeViewRenderer } from '@tiptap/react';
 import { common, createLowlight } from 'lowlight';
 import {
+  ArrowDownToLine,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpToLine,
+  Bold,
+  CalendarClock,
+  CheckSquare,
+  Clipboard,
+  ClipboardType,
+  Code,
+  Code2,
   Columns3,
-  Plus,
-  Rows3,
-  Trash2,
+  Copy,
+  CornerDownLeft,
+  Eraser,
+  FileCode2,
   GitBranch,
   Heading1,
   Heading2,
-  Code2,
-  Table2,
-  CheckSquare,
+  Heading3,
+  Highlighter,
+  Italic,
+  Link2,
+  List,
+  ListOrdered,
+  Minus,
+  Pilcrow,
+  Plus,
   Quote,
+  Rows3,
+  Scissors,
+  Search,
   Sigma,
   Sparkles,
+  Strikethrough,
+  Table2,
+  Trash2,
 } from 'lucide-react';
 import type { HeadingItem } from '../types/editor';
 import type { MarkdownEditCommand } from '../utils/shortcuts';
 import type { PluginCommandContext, PluginSlashCommand } from '../plugins/pluginApi';
 import { editorJsonToMarkdown, markdownToEditorHtml } from '../utils/markdownCodec';
+import { formatLocalDateTime } from '../utils/contextMenuUtils';
+import { ContextMenu, type ContextMenuEntry } from './ContextMenu';
 import {
   CodeBlockNodeView,
   InlineMathExtension,
@@ -90,6 +116,8 @@ interface LiveMarkdownEditorProps {
   markdown: string;
   onChangeMarkdown: (nextMarkdown: string) => void;
   onOpenDiagramBuilder: () => void;
+  onFindText?: (query: string) => void;
+  onNotify?: (msg: string) => void;
   onActiveFormatChange?: (state: ActiveFormatState) => void;
   pluginSlashCommands: PluginSlashCommand[];
   pluginContext: PluginCommandContext;
@@ -112,6 +140,8 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       markdown,
       onChangeMarkdown,
       onOpenDiagramBuilder,
+      onFindText,
+      onNotify,
       onActiveFormatChange,
       pluginSlashCommands,
       pluginContext,
@@ -129,6 +159,12 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const [slashQuery, setSlashQuery] = useState('');
     const [slashIndex, setSlashIndex] = useState(0);
     const [inTable, setInTable] = useState(false);
+    const [ctxMenu, setCtxMenu] = useState<{
+      open: boolean;
+      x: number;
+      y: number;
+      items: ContextMenuEntry[];
+    }>({ open: false, x: 0, y: 0, items: [] });
 
     const emitFormatState = useCallback(
       (ed: ReturnType<typeof useEditor>) => {
@@ -483,6 +519,727 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       item.run();
     };
 
+    const writeClipboardSafe = useCallback(
+      async (text: string, successMsg?: string) => {
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            if (successMsg) onNotify?.(successMsg);
+          }
+        } catch {
+          onNotify?.('复制失败，请检查剪贴板权限');
+        }
+      },
+      [onNotify]
+    );
+
+    const pasteFromClipboard = useCallback(
+      async (plainTextOnly: boolean) => {
+        if (!editor) return;
+        try {
+          if (!navigator.clipboard?.readText) {
+            onNotify?.('当前环境不支持直接读取剪贴板，请使用 Ctrl+V');
+            return;
+          }
+          const text = await navigator.clipboard.readText();
+          if (!text) return;
+          if (plainTextOnly) {
+            editor.chain().focus().insertContent({ type: 'text', text }).run();
+          } else {
+            insertMarkdownAtCursor(text);
+          }
+        } catch {
+          onNotify?.('读取剪贴板受限，请直接使用 Ctrl+V 粘贴');
+        }
+      },
+      [editor, insertMarkdownAtCursor, onNotify]
+    );
+
+    const handleEditorContextMenu = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>) => {
+        if (!editor) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        const targetEl = e.target as HTMLElement | null;
+
+        // 1. Mermaid diagram block context
+        const mermaidEl = targetEl?.closest('[data-testid="live-mermaid-block"]') as HTMLElement | null;
+        if (mermaidEl) {
+          let foundPos = -1;
+          let foundCode = '';
+          let foundSize = 0;
+          try {
+            const rawPos = editor.view.posAtDOM(mermaidEl, 0);
+            for (const probe of [rawPos, rawPos - 1, rawPos + 1]) {
+              if (probe >= 0 && probe <= editor.state.doc.content.size) {
+                const node = editor.state.doc.nodeAt(probe);
+                if (node && node.type.name === 'mermaidBlock') {
+                  foundPos = probe;
+                  foundCode = String(node.attrs.code || '');
+                  foundSize = node.nodeSize;
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Fallback below
+          }
+
+          if (foundPos >= 0) {
+            const mermaidPos = foundPos;
+            const mermaidCode = foundCode;
+            const mermaidSize = foundSize;
+            setCtxMenu({
+              open: true,
+              x: e.clientX,
+              y: e.clientY,
+              items: [
+                { type: 'header', id: 'hdr-mermaid', label: '图形图表块操作' },
+                {
+                  type: 'action',
+                  id: 'mermaid-edit',
+                  label: '打开图形化图表编辑器',
+                  icon: <GitBranch className="w-3.5 h-3.5" />,
+                  onClick: () => {
+                    window.dispatchEvent(
+                      new CustomEvent('mojian:edit-diagram', {
+                        detail: {
+                          code: mermaidCode,
+                          onSave: (nextCode: string) => {
+                            const node = editor.state.doc.nodeAt(mermaidPos);
+                            if (node && node.type.name === 'mermaidBlock') {
+                              const tr = editor.state.tr.setNodeMarkup(mermaidPos, undefined, {
+                                ...node.attrs,
+                                code: nextCode,
+                              });
+                              editor.view.dispatch(tr);
+                            }
+                          },
+                        },
+                      })
+                    );
+                  },
+                },
+                {
+                  type: 'action',
+                  id: 'mermaid-copy',
+                  label: '复制 Mermaid 源码',
+                  icon: <Copy className="w-3.5 h-3.5" />,
+                  onClick: () => void writeClipboardSafe(mermaidCode, '已复制 Mermaid 源码'),
+                },
+                {
+                  type: 'action',
+                  id: 'mermaid-insert-below',
+                  label: '在下方新建段落',
+                  icon: <CornerDownLeft className="w-3.5 h-3.5" />,
+                  onClick: () => {
+                    editor
+                      .chain()
+                      .focus()
+                      .insertContentAt(mermaidPos + mermaidSize, { type: 'paragraph' })
+                      .setTextSelection(mermaidPos + mermaidSize + 1)
+                      .run();
+                  },
+                },
+                { type: 'separator', id: 'sep-mermaid' },
+                {
+                  type: 'action',
+                  id: 'mermaid-delete',
+                  label: '删除图表',
+                  danger: true,
+                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                  onClick: () => {
+                    editor
+                      .chain()
+                      .focus()
+                      .deleteRange({ from: mermaidPos, to: mermaidPos + mermaidSize })
+                      .run();
+                  },
+                },
+              ],
+            });
+            return;
+          }
+        }
+
+        // If right-clicked with empty selection, move caret to clicked position so table/code detection is accurate
+        if (editor.state.selection.empty) {
+          const coords = editor.view.posAtCoords({ left: e.clientX, top: e.clientY });
+          if (coords && typeof coords.pos === 'number') {
+            editor.commands.setTextSelection(coords.pos);
+          }
+        }
+
+        // 2. Code block context
+        const codeEl = targetEl?.closest('[data-testid="live-code-block"]') as HTMLElement | null;
+        if (codeEl || editor.isActive('codeBlock')) {
+          const getCodeBlockText = () => {
+            const { $from } = editor.state.selection;
+            for (let depth = $from.depth; depth >= 0; depth--) {
+              if ($from.node(depth).type.name === 'codeBlock') {
+                return $from.node(depth).textContent;
+              }
+            }
+            return codeEl?.querySelector('code')?.textContent || '';
+          };
+
+          setCtxMenu({
+            open: true,
+            x: e.clientX,
+            y: e.clientY,
+            items: [
+              { type: 'header', id: 'hdr-code', label: '代码块操作' },
+              {
+                type: 'action',
+                id: 'code-copy',
+                label: '复制全部代码',
+                icon: <Copy className="w-3.5 h-3.5" />,
+                onClick: () => void writeClipboardSafe(getCodeBlockText(), '已复制代码块内容'),
+              },
+              {
+                type: 'action',
+                id: 'code-paste',
+                label: '粘贴代码',
+                shortcut: 'Ctrl+V',
+                icon: <Clipboard className="w-3.5 h-3.5" />,
+                onClick: () => void pasteFromClipboard(true),
+              },
+              {
+                type: 'action',
+                id: 'code-exit',
+                label: '在下方跳出并新建段落',
+                icon: <CornerDownLeft className="w-3.5 h-3.5" />,
+                onClick: () => {
+                  const { $from } = editor.state.selection;
+                  for (let depth = $from.depth; depth >= 0; depth--) {
+                    if ($from.node(depth).type.name === 'codeBlock') {
+                      const afterPos = $from.after(depth);
+                      editor
+                        .chain()
+                        .focus()
+                        .insertContentAt(afterPos, { type: 'paragraph' })
+                        .setTextSelection(afterPos + 1)
+                        .run();
+                      return;
+                    }
+                  }
+                  editor.chain().focus().exitCode().run();
+                },
+              },
+              { type: 'separator', id: 'sep-code' },
+              {
+                type: 'action',
+                id: 'code-delete',
+                label: '删除代码块',
+                danger: true,
+                icon: <Trash2 className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().deleteNode('codeBlock').run(),
+              },
+            ],
+          });
+          return;
+        }
+
+        const { from, to, empty } = editor.state.selection;
+        const selectedPlain = empty ? '' : editor.state.doc.textBetween(from, to, '\n');
+
+        // 3. Table cell context
+        if (editor.isActive('table') || Boolean(targetEl?.closest('table'))) {
+          setCtxMenu({
+            open: true,
+            x: e.clientX,
+            y: e.clientY,
+            items: [
+              { type: 'header', id: 'hdr-table', label: '表格单元格操作' },
+              {
+                type: 'action',
+                id: 'tbl-cut',
+                label: '剪切',
+                shortcut: 'Ctrl+X',
+                disabled: empty,
+                icon: <Scissors className="w-3.5 h-3.5" />,
+                onClick: () => {
+                  void writeClipboardSafe(selectedPlain);
+                  editor.chain().focus().deleteSelection().run();
+                },
+              },
+              {
+                type: 'action',
+                id: 'tbl-copy',
+                label: '复制',
+                shortcut: 'Ctrl+C',
+                disabled: empty,
+                icon: <Copy className="w-3.5 h-3.5" />,
+                onClick: () => void writeClipboardSafe(selectedPlain, '已复制所选文本'),
+              },
+              {
+                type: 'action',
+                id: 'tbl-paste',
+                label: '粘贴',
+                shortcut: 'Ctrl+V',
+                icon: <Clipboard className="w-3.5 h-3.5" />,
+                onClick: () => void pasteFromClipboard(true),
+              },
+              { type: 'separator', id: 'sep-tbl-1' },
+              {
+                type: 'action',
+                id: 'tbl-row-before',
+                label: '在上方插入行',
+                icon: <ArrowUpToLine className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().addRowBefore().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-row-after',
+                label: '在下方插入行',
+                icon: <ArrowDownToLine className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().addRowAfter().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-col-before',
+                label: '在左侧插入列',
+                icon: <ArrowLeftToLine className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().addColumnBefore().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-col-after',
+                label: '在右侧插入列',
+                icon: <ArrowRightToLine className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().addColumnAfter().run(),
+              },
+              { type: 'separator', id: 'sep-tbl-2' },
+              {
+                type: 'action',
+                id: 'tbl-del-row',
+                label: '删除当前行',
+                danger: true,
+                icon: <Rows3 className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().deleteRow().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-del-col',
+                label: '删除当前列',
+                danger: true,
+                icon: <Columns3 className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().deleteColumn().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-del-all',
+                label: '删除整个表格',
+                danger: true,
+                icon: <Trash2 className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().deleteTable().run(),
+              },
+            ],
+          });
+          return;
+        }
+
+        // 4. Text selection context (Format strip + Clipboard + Copy as Markdown + Convert + Find)
+        if (!empty) {
+          const copySelectedAsMarkdown = () => {
+            try {
+              const slice = editor.state.selection.content();
+              const jsonContent = slice.content.toJSON();
+              const md = editorJsonToMarkdown({
+                type: 'doc',
+                content: Array.isArray(jsonContent) ? jsonContent : [],
+              });
+              void writeClipboardSafe(md || selectedPlain, '已复制为 Markdown 源码');
+            } catch {
+              void writeClipboardSafe(selectedPlain, '已复制所选文本');
+            }
+          };
+
+          setCtxMenu({
+            open: true,
+            x: e.clientX,
+            y: e.clientY,
+            items: [
+              {
+                type: 'format-strip',
+                id: 'sel-fmt-strip',
+                items: [
+                  {
+                    id: 'fmt-bold',
+                    label: '加粗',
+                    title: '加粗 (Ctrl+B)',
+                    active: editor.isActive('bold'),
+                    icon: <Bold className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('bold'),
+                  },
+                  {
+                    id: 'fmt-italic',
+                    label: '斜体',
+                    title: '斜体 (Ctrl+I)',
+                    active: editor.isActive('italic'),
+                    icon: <Italic className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('italic'),
+                  },
+                  {
+                    id: 'fmt-strike',
+                    label: '删除线',
+                    title: '删除线',
+                    active: editor.isActive('strike'),
+                    icon: <Strikethrough className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('strikethrough'),
+                  },
+                  {
+                    id: 'fmt-code',
+                    label: '行内代码',
+                    title: '行内代码',
+                    active: editor.isActive('code'),
+                    icon: <Code className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('inlineCode'),
+                  },
+                  {
+                    id: 'fmt-highlight',
+                    label: '高亮',
+                    title: '高亮标记',
+                    active: editor.isActive('highlight'),
+                    icon: <Highlighter className="w-3.5 h-3.5" />,
+                    onClick: () => editor.chain().focus().toggleHighlight().run(),
+                  },
+                  {
+                    id: 'fmt-link',
+                    label: '链接',
+                    title: '插入 / 取消链接',
+                    active: editor.isActive('link'),
+                    icon: <Link2 className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('link'),
+                  },
+                ],
+              },
+              { type: 'separator', id: 'sep-sel-1' },
+              {
+                type: 'action',
+                id: 'sel-cut',
+                label: '剪切',
+                shortcut: 'Ctrl+X',
+                icon: <Scissors className="w-3.5 h-3.5" />,
+                onClick: () => {
+                  void writeClipboardSafe(selectedPlain);
+                  editor.chain().focus().deleteSelection().run();
+                },
+              },
+              {
+                type: 'action',
+                id: 'sel-copy',
+                label: '复制',
+                shortcut: 'Ctrl+C',
+                icon: <Copy className="w-3.5 h-3.5" />,
+                onClick: () => void writeClipboardSafe(selectedPlain, '已复制所选文本'),
+              },
+              {
+                type: 'action',
+                id: 'sel-copy-md',
+                label: '复制为 Markdown 源码',
+                icon: <FileCode2 className="w-3.5 h-3.5" />,
+                onClick: copySelectedAsMarkdown,
+              },
+              {
+                type: 'action',
+                id: 'sel-paste',
+                label: '粘贴',
+                shortcut: 'Ctrl+V',
+                icon: <Clipboard className="w-3.5 h-3.5" />,
+                onClick: () => void pasteFromClipboard(false),
+              },
+              {
+                type: 'action',
+                id: 'sel-paste-plain',
+                label: '粘贴为纯文本',
+                shortcut: 'Ctrl+Shift+V',
+                icon: <ClipboardType className="w-3.5 h-3.5" />,
+                onClick: () => void pasteFromClipboard(true),
+              },
+              { type: 'separator', id: 'sep-sel-2' },
+              {
+                type: 'action',
+                id: 'sel-convert',
+                label: '转换为',
+                icon: <Pilcrow className="w-3.5 h-3.5" />,
+                children: [
+                  {
+                    type: 'action',
+                    id: 'conv-h1',
+                    label: '一级标题 H1',
+                    icon: <Heading1 className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('h1'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-h2',
+                    label: '二级标题 H2',
+                    icon: <Heading2 className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('h2'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-h3',
+                    label: '三级标题 H3',
+                    icon: <Heading3 className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('h3'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-quote',
+                    label: '引用块',
+                    icon: <Quote className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('quote'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-ul',
+                    label: '无序列表',
+                    icon: <List className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('ul'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-ol',
+                    label: '有序列表',
+                    icon: <ListOrdered className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('ol'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-task',
+                    label: '任务列表',
+                    icon: <CheckSquare className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('checklist'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'conv-code',
+                    label: '代码块',
+                    icon: <Code2 className="w-3.5 h-3.5" />,
+                    onClick: () => runCommand('codeBlock'),
+                  },
+                  { type: 'separator', id: 'sep-conv' },
+                  {
+                    type: 'action',
+                    id: 'conv-clear',
+                    label: '清除行内格式',
+                    icon: <Eraser className="w-3.5 h-3.5" />,
+                    onClick: () => editor.chain().focus().unsetAllMarks().run(),
+                  },
+                ],
+              },
+              ...(onFindText
+                ? [
+                    {
+                      type: 'action' as const,
+                      id: 'sel-find',
+                      label: '在文档中查找所选文本',
+                      shortcut: 'Ctrl+F',
+                      icon: <Search className="w-3.5 h-3.5" />,
+                      onClick: () => onFindText(selectedPlain.split('\n')[0].trim().slice(0, 80)),
+                    },
+                  ]
+                : []),
+            ],
+          });
+          return;
+        }
+
+        // 5. Empty caret / normal paragraph context
+        const caretItems: ContextMenuEntry[] = [
+          {
+            type: 'action',
+            id: 'caret-paste',
+            label: '粘贴',
+            shortcut: 'Ctrl+V',
+            icon: <Clipboard className="w-3.5 h-3.5" />,
+            onClick: () => void pasteFromClipboard(false),
+          },
+          {
+            type: 'action',
+            id: 'caret-paste-plain',
+            label: '粘贴为纯文本',
+            shortcut: 'Ctrl+Shift+V',
+            icon: <ClipboardType className="w-3.5 h-3.5" />,
+            onClick: () => void pasteFromClipboard(true),
+          },
+          {
+            type: 'action',
+            id: 'caret-select-all',
+            label: '全选文档',
+            shortcut: 'Ctrl+A',
+            icon: <CheckSquare className="w-3.5 h-3.5" />,
+            onClick: () => editor.chain().focus().selectAll().run(),
+          },
+          { type: 'separator', id: 'sep-caret-1' },
+          {
+            type: 'action',
+            id: 'caret-insert',
+            label: '快速插入',
+            icon: <Plus className="w-3.5 h-3.5" />,
+            children: [
+              {
+                type: 'action',
+                id: 'ins-table',
+                label: '交互表格 (3×3)',
+                icon: <Table2 className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('table', { rows: 3, cols: 3 }),
+              },
+              {
+                type: 'action',
+                id: 'ins-code',
+                label: '代码块',
+                icon: <Code2 className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('codeBlock'),
+              },
+              {
+                type: 'action',
+                id: 'ins-diagram',
+                label: '图形化图表',
+                icon: <GitBranch className="w-3.5 h-3.5" />,
+                onClick: onOpenDiagramBuilder,
+              },
+              {
+                type: 'action',
+                id: 'ins-math',
+                label: '数学公式块',
+                icon: <Sigma className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('mathBlock'),
+              },
+              {
+                type: 'action',
+                id: 'ins-task',
+                label: '任务清单',
+                icon: <CheckSquare className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('checklist'),
+              },
+              {
+                type: 'action',
+                id: 'ins-hr',
+                label: '水平分割线',
+                icon: <Minus className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('hr'),
+              },
+              {
+                type: 'action',
+                id: 'ins-datetime',
+                label: '当前日期时间',
+                icon: <CalendarClock className="w-3.5 h-3.5" />,
+                onClick: () =>
+                  editor.chain().focus().insertContent(formatLocalDateTime()).run(),
+              },
+            ],
+          },
+          {
+            type: 'action',
+            id: 'caret-para',
+            label: '段落类型',
+            icon: <Pilcrow className="w-3.5 h-3.5" />,
+            children: [
+              {
+                type: 'action',
+                id: 'para-p',
+                label: '正文段落',
+                icon: <Pilcrow className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().setParagraph().run(),
+              },
+              {
+                type: 'action',
+                id: 'para-h1',
+                label: '一级标题 H1',
+                icon: <Heading1 className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('h1'),
+              },
+              {
+                type: 'action',
+                id: 'para-h2',
+                label: '二级标题 H2',
+                icon: <Heading2 className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('h2'),
+              },
+              {
+                type: 'action',
+                id: 'para-h3',
+                label: '三级标题 H3',
+                icon: <Heading3 className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('h3'),
+              },
+              {
+                type: 'action',
+                id: 'para-quote',
+                label: '引用块',
+                icon: <Quote className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('quote'),
+              },
+              {
+                type: 'action',
+                id: 'para-ul',
+                label: '无序列表',
+                icon: <List className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('ul'),
+              },
+              {
+                type: 'action',
+                id: 'para-ol',
+                label: '有序列表',
+                icon: <ListOrdered className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('ol'),
+              },
+            ],
+          },
+        ];
+
+        if (pluginSlashCommands.length > 0) {
+          caretItems.push({
+            type: 'action',
+            id: 'caret-plugins',
+            label: '插件命令',
+            icon: <Sparkles className="w-3.5 h-3.5" />,
+            children: pluginSlashCommands.map((cmd) => ({
+              type: 'action',
+              id: `plugin-cmd-${cmd.id}`,
+              label: cmd.title,
+              icon: <Sparkles className="w-3.5 h-3.5" />,
+              onClick: () => cmd.run(pluginContext),
+            })),
+          });
+        }
+
+        caretItems.push({
+          type: 'action',
+          id: 'caret-slash',
+          label: '唤起 / 命令与插件面板',
+          shortcut: '/',
+          icon: <Sparkles className="w-3.5 h-3.5" />,
+          onClick: () => {
+            setSlashQuery('');
+            setSlashIndex(0);
+            setSlashOpen(true);
+          },
+        });
+
+        setCtxMenu({
+          open: true,
+          x: e.clientX,
+          y: e.clientY,
+          items: caretItems,
+        });
+      },
+      [
+        editor,
+        runCommand,
+        onOpenDiagramBuilder,
+        onFindText,
+        pluginSlashCommands,
+        pluginContext,
+        writeClipboardSafe,
+        pasteFromClipboard,
+      ]
+    );
+
     return (
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
         {/* Contextual Table Editing Bar — appears cleanly whenever cursor is inside a table */}
@@ -549,6 +1306,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         <div
           ref={scrollContainerRef}
           data-testid="live-markdown-editor-canvas"
+          onContextMenu={handleEditorContextMenu}
           onClick={(e) => {
             if (e.target === scrollContainerRef.current) {
               editor?.commands.focus('end');
@@ -561,6 +1319,15 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             <EditorContent editor={editor} />
           </div>
         </div>
+
+        <ContextMenu
+          open={ctxMenu.open}
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={ctxMenu.items}
+          ariaLabel="正文编辑区快捷菜单"
+          onClose={() => setCtxMenu((prev) => ({ ...prev, open: false }))}
+        />
 
         {/* Slash Command / Plugin Palette Modal */}
         {slashOpen && (
