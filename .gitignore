@@ -8,5 +8,7 @@ android/
 coverage/
 .DS_Store
 *.log
+*.jks
+*.keystore
 .env*
 !.env.example

@@ -197,15 +197,30 @@ jobs:
             return 1
           }
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
+            if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD is missing."
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > app/release.keystore
+            keytool -list -keystore app/release.keystore -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" > /dev/null
             run_gradle assembleRelease \
               -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
               -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
-              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
-            APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD" \
+              -Pandroid.injected.signing.v1-enabled=true \
+              -Pandroid.injected.signing.v2-enabled=true
+            rm -f app/release.keystore
+            APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+            if [ -z "$APK_FILE" ]; then
+              echo "::error::Signed release APK not found (only unsigned APK produced)."
+              exit 1
+            fi
+            APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+            "$APKSIGNER" verify --print-certs "$APK_FILE"
             cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Release.apk"
           else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not configured — falling back to ephemeral Debug keystore (will cause signature conflict on in-place upgrade)."
             run_gradle assembleDebug
             APK_FILE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
             cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Debug.apk"
