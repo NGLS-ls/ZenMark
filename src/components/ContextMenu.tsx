@@ -1,7 +1,11 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronRight } from 'lucide-react';
-import { computeMenuPosition, shouldFlipSubmenuLeft } from '../utils/contextMenuUtils';
+import {
+  computeMenuPosition,
+  computeSubmenuPosition,
+  type SubmenuPosition,
+} from '../utils/contextMenuUtils';
 
 export interface ContextMenuFormatButton {
   id: string;
@@ -49,10 +53,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   ariaLabel = '快捷右键菜单',
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const submenuRef = useRef<HTMLDivElement | null>(null);
+  const triggerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
+  const [subPos, setSubPos] = useState<SubmenuPosition | null>(null);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [openSubId, setOpenSubId] = useState<string | null>(null);
-  const [flipSubLeft, setFlipSubLeft] = useState<boolean>(false);
 
   const actionableIndices = useMemo(() => {
     const indices: number[] = [];
@@ -64,39 +70,79 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     return indices;
   }, [items]);
 
+  const activeSubEntry = useMemo(() => {
+    if (!openSubId) return null;
+    const found = items.find((item) => item.type === 'action' && item.id === openSubId);
+    if (found && found.type === 'action' && found.children && found.children.length > 0) {
+      return found;
+    }
+    return null;
+  }, [items, openSubId]);
+
   useEffect(() => {
     if (open) {
       setActiveIndex(-1);
       setOpenSubId(null);
+      setSubPos(null);
     }
   }, [open, x, y]);
 
   useLayoutEffect(() => {
     if (!open || !menuRef.current) return;
     const rect = menuRef.current.getBoundingClientRect();
+    const measuredHeight = Math.max(rect.height, menuRef.current.scrollHeight);
     const next = computeMenuPosition(
       x,
       y,
       rect.width || 232,
-      rect.height || 260,
+      measuredHeight || 260,
       window.innerWidth,
       window.innerHeight
     );
     setPos(next);
-    setFlipSubLeft(shouldFlipSubmenuLeft(next.left + (rect.width || 232), 196, window.innerWidth));
   }, [open, x, y, items]);
+
+  useLayoutEffect(() => {
+    if (!open || !openSubId || !submenuRef.current) {
+      setSubPos(null);
+      return;
+    }
+    const triggerEl = triggerRefs.current.get(openSubId);
+    if (!triggerEl) {
+      setSubPos(null);
+      return;
+    }
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const subRect = submenuRef.current.getBoundingClientRect();
+    const measuredHeight = Math.max(subRect.height, submenuRef.current.scrollHeight);
+    setSubPos(
+      computeSubmenuPosition(
+        triggerRect,
+        subRect.width || 196,
+        measuredHeight || 220,
+        window.innerWidth,
+        window.innerHeight
+      )
+    );
+  }, [open, openSubId, pos, items]);
 
   useEffect(() => {
     if (!open) return;
 
+    const isInsideMenuTree = (target: EventTarget | null) => {
+      const node = target as Node | null;
+      if (!node) return false;
+      return Boolean(menuRef.current?.contains(node) || submenuRef.current?.contains(node));
+    };
+
     const handlePointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (!isInsideMenuTree(e.target)) {
         onClose();
       }
     };
 
     const handleScroll = (e: Event) => {
-      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+      if (isInsideMenuTree(e.target)) return;
       onClose();
     };
 
@@ -167,21 +213,23 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   if (!open || items.length === 0 || typeof document === 'undefined') return null;
 
   return createPortal(
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={ariaLabel}
-      data-testid="custom-context-menu"
-      onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-[100] min-w-[228px] max-w-[280px] py-1.5 rounded-xl shadow-2xl select-none text-xs"
-      style={{
-        left: `${pos.left}px`,
-        top: `${pos.top}px`,
-        backgroundColor: 'var(--md-bg)',
-        border: '1px solid var(--md-border)',
-        color: 'var(--md-text)',
-      }}
-    >
+    <>
+      <div
+        ref={menuRef}
+        role="menu"
+        aria-label={ariaLabel}
+        data-testid="custom-context-menu"
+        onContextMenu={(e) => e.preventDefault()}
+        className="fixed z-[100] min-w-[228px] max-w-[280px] py-1.5 rounded-xl shadow-2xl select-none text-xs overflow-y-auto"
+        style={{
+          left: `${pos.left}px`,
+          top: `${pos.top}px`,
+          maxHeight: 'calc(100vh - 20px)',
+          backgroundColor: 'var(--md-bg)',
+          border: '1px solid var(--md-border)',
+          color: 'var(--md-text)',
+        }}
+      >
       {items.map((entry, idx) => {
         if (entry.type === 'separator') {
           return (
@@ -247,6 +295,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         return (
           <div
             key={entry.id}
+            ref={(el) => {
+              if (el) {
+                triggerRefs.current.set(entry.id, el);
+              } else {
+                triggerRefs.current.delete(entry.id);
+              }
+            }}
             className="relative"
             onMouseEnter={() => {
               if (!entry.disabled) setActiveIndex(idx);
@@ -309,86 +364,93 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 {hasChildren && <ChevronRight className="w-3.5 h-3.5" />}
               </span>
             </button>
-
-            {subVisible && entry.children && (
-              <div
-                role="menu"
-                className={`absolute top-0 z-[110] min-w-[184px] max-w-[240px] py-1.5 rounded-xl shadow-2xl ${
-                  flipSubLeft ? 'right-full mr-1' : 'left-full ml-1'
-                }`}
-                style={{
-                  backgroundColor: 'var(--md-bg)',
-                  border: '1px solid var(--md-border)',
-                  color: 'var(--md-text)',
-                }}
-              >
-                {entry.children.map((sub) => {
-                  if (sub.type === 'separator') {
-                    return (
-                      <div
-                        key={sub.id}
-                        role="separator"
-                        className="my-1"
-                        style={{ borderTop: '1px solid var(--md-border)' }}
-                      />
-                    );
-                  }
-                  if (sub.type === 'header') {
-                    return (
-                      <div
-                        key={sub.id}
-                        className="px-3 py-1 text-[11px] font-semibold truncate"
-                        style={{ color: 'var(--md-muted)' }}
-                      >
-                        {sub.label}
-                      </div>
-                    );
-                  }
-                  if (sub.type !== 'action') return null;
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      role="menuitem"
-                      disabled={sub.disabled}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        if (sub.disabled) return;
-                        onClose();
-                        sub.onClick?.();
-                      }}
-                      className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left transition-colors hover:opacity-85 ${
-                        sub.disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
-                      } ${sub.danger && !sub.disabled ? 'text-red-600 dark:text-red-400' : ''}`}
-                      onMouseEnter={(e) => {
-                        if (!sub.disabled) e.currentTarget.style.backgroundColor = 'var(--md-surface)';
-                      }}
-                      onMouseLeave={(e) => {
-                        e.currentTarget.style.backgroundColor = 'transparent';
-                      }}
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        {sub.icon && (
-                          <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0" style={{ color: 'var(--md-muted)' }}>
-                            {sub.icon}
-                          </span>
-                        )}
-                        <span className="truncate">{sub.label}</span>
-                      </span>
-                      {sub.shortcut && (
-                        <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--md-muted)' }}>
-                          {sub.shortcut}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
           </div>
         );
       })}
-    </div>,
+      </div>
+
+      {activeSubEntry && activeSubEntry.children && (
+        <div
+          ref={submenuRef}
+          role="menu"
+          aria-label={activeSubEntry.label}
+          data-testid="custom-context-submenu"
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-[110] min-w-[184px] max-w-[248px] py-1.5 rounded-xl shadow-2xl select-none text-xs overflow-y-auto"
+          style={{
+            left: `${subPos ? subPos.left : pos.left}px`,
+            top: `${subPos ? subPos.top : pos.top}px`,
+            maxHeight: `${subPos ? subPos.maxHeight : Math.max(120, window.innerHeight - 20)}px`,
+            visibility: subPos ? 'visible' : 'hidden',
+            backgroundColor: 'var(--md-bg)',
+            border: '1px solid var(--md-border)',
+            color: 'var(--md-text)',
+          }}
+        >
+          {activeSubEntry.children.map((sub) => {
+            if (sub.type === 'separator') {
+              return (
+                <div
+                  key={sub.id}
+                  role="separator"
+                  className="my-1"
+                  style={{ borderTop: '1px solid var(--md-border)' }}
+                />
+              );
+            }
+            if (sub.type === 'header') {
+              return (
+                <div
+                  key={sub.id}
+                  className="px-3 py-1 text-[11px] font-semibold truncate"
+                  style={{ color: 'var(--md-muted)' }}
+                >
+                  {sub.label}
+                </div>
+              );
+            }
+            if (sub.type !== 'action') return null;
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                role="menuitem"
+                disabled={sub.disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (sub.disabled) return;
+                  onClose();
+                  sub.onClick?.();
+                }}
+                className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left transition-colors hover:opacity-85 ${
+                  sub.disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                } ${sub.danger && !sub.disabled ? 'text-red-600 dark:text-red-400' : ''}`}
+                onMouseEnter={(e) => {
+                  if (!sub.disabled) e.currentTarget.style.backgroundColor = 'var(--md-surface)';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.backgroundColor = 'transparent';
+                }}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {sub.icon && (
+                    <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0" style={{ color: 'var(--md-muted)' }}>
+                      {sub.icon}
+                    </span>
+                  )}
+                  <span className="truncate">{sub.label}</span>
+                </span>
+                {sub.shortcut && (
+                  <span className="text-[11px] font-mono shrink-0" style={{ color: 'var(--md-muted)' }}>
+                    {sub.shortcut}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </>,
     document.body
   );
 };
