@@ -85,6 +85,37 @@ test('editorJsonToMarkdown serializes TipTap JSON including inlineMath back to c
   assert.match(md, /\$\$\na\^2 \+ b\^2 = c\^2\n\$\$/);
 });
 
+test('markdownCodec preserves Base64 embedded images and auto-linkifies bare URLs', () => {
+  const sampleDataUrl =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const md = `访问 https://github.com/NGLS-ls/ZenMark 查看文档\n\n![截图](${sampleDataUrl})\n`;
+  const html = markdownToEditorHtml(md);
+  assert.match(html, /<a href="https:\/\/github\.com\/NGLS-ls\/ZenMark">/);
+  assert.match(html, /<img src="data:image\/png;base64,iVBORw0KGgo/);
+
+  const serialized = editorJsonToMarkdown({
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          {
+            type: 'text',
+            text: '项目主页',
+            marks: [{ type: 'link', attrs: { href: 'https://github.com/NGLS-ls/ZenMark' } }],
+          },
+        ],
+      },
+      {
+        type: 'image',
+        attrs: { src: sampleDataUrl, alt: '截图' },
+      },
+    ],
+  });
+  assert.match(serialized, /\[项目主页\]\(https:\/\/github\.com\/NGLS-ls\/ZenMark\)/);
+  assert.match(serialized, /!\[截图\]\(data:image\/png;base64,/);
+});
+
 test('diagramCanvasModel computes orthogonal right-angle polyline connectors and round-trips Mermaid stepAfter', () => {
   // Diagonal side branch: right port -> horizontal -> 90° bend -> top port (exact L-elbow)
   const elbow = computeEdgePath(

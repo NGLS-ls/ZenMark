@@ -11,6 +11,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  ImagePlus,
   Italic,
   Link2,
   List,
@@ -92,7 +93,8 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
     { id: 'ul', label: '无序列表', active: activeFormat?.ul, icon: <List className="w-4 h-4" /> },
     { id: 'ol', label: '有序列表', active: activeFormat?.ol, icon: <ListOrdered className="w-4 h-4" /> },
     { id: 'checklist', label: '任务列表', active: activeFormat?.checklist, icon: <CheckSquare className="w-4 h-4" /> },
-    { id: 'link', label: '超链接', icon: <Link2 className="w-4 h-4" /> },
+    { id: 'link', label: '超链接', active: activeFormat?.link, icon: <Link2 className="w-4 h-4" /> },
+    { id: 'image', label: '插入图片', icon: <ImagePlus className="w-4 h-4" /> },
     { id: 'mathBlock', label: '数学公式 (KaTeX)', icon: <Sigma className="w-4 h-4" /> },
     { id: 'hr', label: '分割线', icon: <Minus className="w-4 h-4" /> },
   ];
@@ -132,6 +134,19 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
       active: activeFormat?.ul,
       icon: <List className="w-4 h-4" />,
       onClick: () => onCommand('ul'),
+    },
+    {
+      id: 'image',
+      label: '图片',
+      icon: <ImagePlus className="w-4 h-4" />,
+      onClick: () => onCommand('image'),
+    },
+    {
+      id: 'link',
+      label: '链接',
+      active: activeFormat?.link,
+      icon: <Link2 className="w-4 h-4" />,
+      onClick: () => onCommand('link'),
     },
     {
       id: 'codeBlock',

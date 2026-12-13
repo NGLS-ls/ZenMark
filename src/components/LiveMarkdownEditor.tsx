@@ -39,17 +39,20 @@ import {
   Copy,
   CornerDownLeft,
   Eraser,
+  ExternalLink,
   FileCode2,
   GitBranch,
   Heading1,
   Heading2,
   Heading3,
   Highlighter,
+  ImagePlus,
   Italic,
   Link2,
   List,
   ListOrdered,
   Minus,
+  Pencil,
   Pilcrow,
   Plus,
   Quote,
@@ -61,12 +64,22 @@ import {
   Strikethrough,
   Table2,
   Trash2,
+  Unlink,
+  Upload,
+  X,
 } from 'lucide-react';
 import type { HeadingItem } from '../types/editor';
 import type { MarkdownEditCommand } from '../utils/shortcuts';
 import type { PluginCommandContext, PluginSlashCommand } from '../plugins/pluginApi';
 import { editorJsonToMarkdown, markdownToEditorHtml } from '../utils/markdownCodec';
 import { formatLocalDateTime } from '../utils/contextMenuUtils';
+import {
+  extractUrlAtOffset,
+  isValidImageSrc,
+  normalizeDocumentLink,
+  openDocumentLinkInBrowser,
+  readImageFileToDataUrl,
+} from '../utils/editorMediaUtils';
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu';
 import {
   CodeBlockNodeView,
@@ -109,6 +122,7 @@ export interface ActiveFormatState {
   ol: boolean;
   checklist: boolean;
   inTable: boolean;
+  link?: boolean;
 }
 
 interface LiveMarkdownEditorProps {
@@ -159,6 +173,23 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const [slashQuery, setSlashQuery] = useState('');
     const [slashIndex, setSlashIndex] = useState(0);
     const [inTable, setInTable] = useState(false);
+    const [activeLink, setActiveLink] = useState<{ href: string; fromMark: boolean } | null>(null);
+    const [ctrlLinkMode, setCtrlLinkMode] = useState(false);
+
+    // Insert Image modal state
+    const [imageModalOpen, setImageModalOpen] = useState(false);
+    const [imageUrlInput, setImageUrlInput] = useState('');
+    const [imageAltInput, setImageAltInput] = useState('');
+    const [imageBusy, setImageBusy] = useState(false);
+    const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+
+    // Edit / Insert Link modal state
+    const [linkModalOpen, setLinkModalOpen] = useState(false);
+    const [linkUrlInput, setLinkUrlInput] = useState('');
+    const [linkTextInput, setLinkTextInput] = useState('');
+    const [linkHasExisting, setLinkHasExisting] = useState(false);
+    const [linkNeedsTextInput, setLinkNeedsTextInput] = useState(false);
+
     const [ctxMenu, setCtxMenu] = useState<{
       open: boolean;
       x: number;
@@ -166,11 +197,40 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       items: ContextMenuEntry[];
     }>({ open: false, x: 0, y: 0, items: [] });
 
+    const insertImageFilesRef = useRef<(files: Blob[], dropPos?: number) => Promise<void>>(
+      async () => {}
+    );
+    const handleOpenLinkRef = useRef<(rawUrl: string) => Promise<void>>(async () => {});
+
+    const detectActiveLink = useCallback((ed: ReturnType<typeof useEditor>) => {
+      if (!ed) {
+        setActiveLink(null);
+        return;
+      }
+      const markHref = ed.getAttributes('link')?.href as string | undefined;
+      if (markHref) {
+        const normalized = normalizeDocumentLink(markHref);
+        if (normalized) {
+          setActiveLink({ href: normalized, fromMark: true });
+          return;
+        }
+      }
+      const { $from } = ed.state.selection;
+      const blockText = $from.parent.textBetween(0, $from.parent.content.size, undefined, '\ufffc');
+      const detected = extractUrlAtOffset(blockText, $from.parentOffset);
+      if (detected) {
+        setActiveLink({ href: detected, fromMark: false });
+        return;
+      }
+      setActiveLink(null);
+    }, []);
+
     const emitFormatState = useCallback(
       (ed: ReturnType<typeof useEditor>) => {
         if (!ed) return;
         const nextTable = ed.isActive('table');
         setInTable(nextTable);
+        detectActiveLink(ed);
         onActiveFormatChange?.({
           h1: ed.isActive('heading', { level: 1 }),
           h2: ed.isActive('heading', { level: 2 }),
@@ -185,12 +245,36 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           ol: ed.isActive('orderedList'),
           checklist: ed.isActive('taskList'),
           inTable: nextTable,
+          link: ed.isActive('link'),
         });
       },
-      [onActiveFormatChange]
+      [onActiveFormatChange, detectActiveLink]
     );
     const emitFormatStateRef = useRef(emitFormatState);
     emitFormatStateRef.current = emitFormatState;
+
+    // Visual cursor hint when holding Ctrl / Cmd on desktop
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Control' || e.key === 'Meta') {
+          setCtrlLinkMode(true);
+        }
+      };
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.key === 'Control' || e.key === 'Meta') {
+          setCtrlLinkMode(false);
+        }
+      };
+      const onBlur = () => setCtrlLinkMode(false);
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', onBlur);
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onKeyUp);
+        window.removeEventListener('blur', onBlur);
+      };
+    }, []);
 
     const editor = useEditor({
       extensions: [
@@ -209,9 +293,21 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         Link.configure({
           openOnClick: false,
           autolink: true,
-          HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' },
+          linkOnPaste: true,
+          defaultProtocol: 'https',
+          HTMLAttributes: {
+            rel: 'noopener noreferrer',
+            target: '_blank',
+            title: '按住 Ctrl 点击在默认浏览器中打开',
+          },
         }),
-        Image.configure({ inline: false }),
+        Image.configure({
+          inline: false,
+          allowBase64: true,
+          HTMLAttributes: {
+            class: 'md-editor-image',
+          },
+        }),
         Highlight,
         Typography,
         Placeholder.configure({
@@ -227,6 +323,97 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           class: 'md-live-editor focus:outline-none',
           'aria-label': '所见即所得 Markdown 编辑器',
           spellcheck: 'false',
+        },
+        handleDOMEvents: {
+          click: (_view, event) => {
+            const anchor = (event.target as HTMLElement | null)?.closest('a[href]');
+            if (anchor) {
+              event.preventDefault();
+            }
+            return false;
+          },
+        },
+        handleClick: (view, pos, event) => {
+          if (event.ctrlKey || event.metaKey) {
+            const anchor = (event.target as HTMLElement | null)?.closest(
+              'a[href]'
+            ) as HTMLAnchorElement | null;
+            let rawHref = anchor?.getAttribute('href') || '';
+            if (!rawHref) {
+              try {
+                const $pos = view.state.doc.resolve(pos);
+                const linkMark = $pos.marks().find((m) => m.type.name === 'link');
+                if (linkMark?.attrs?.href) {
+                  rawHref = String(linkMark.attrs.href);
+                } else {
+                  const blockText = $pos.parent.textBetween(
+                    0,
+                    $pos.parent.content.size,
+                    undefined,
+                    '\ufffc'
+                  );
+                  rawHref = extractUrlAtOffset(blockText, $pos.parentOffset) || '';
+                }
+              } catch {
+                rawHref = '';
+              }
+            }
+            const normalized = normalizeDocumentLink(rawHref);
+            if (normalized) {
+              event.preventDefault();
+              event.stopPropagation();
+              void handleOpenLinkRef.current(normalized);
+              return true;
+            }
+          }
+          return false;
+        },
+        handlePaste: (_view, event) => {
+          const files: File[] = [];
+          const items = event.clipboardData?.items;
+          if (items) {
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i];
+              if (item.kind === 'file' && item.type.startsWith('image/')) {
+                const f = item.getAsFile();
+                if (f) files.push(f);
+              }
+            }
+          }
+          if (files.length === 0 && event.clipboardData?.files?.length) {
+            for (let i = 0; i < event.clipboardData.files.length; i++) {
+              const f = event.clipboardData.files[i];
+              if (f && f.type.startsWith('image/')) {
+                files.push(f);
+              }
+            }
+          }
+          if (files.length > 0) {
+            event.preventDefault();
+            void insertImageFilesRef.current(files);
+            return true;
+          }
+          return false;
+        },
+        handleDrop: (view, event) => {
+          const dtFiles = event.dataTransfer?.files;
+          if (!dtFiles || dtFiles.length === 0) return false;
+          const imageFiles: File[] = [];
+          for (let i = 0; i < dtFiles.length; i++) {
+            const f = dtFiles[i];
+            if (
+              f &&
+              (f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))
+            ) {
+              imageFiles.push(f);
+            }
+          }
+          if (imageFiles.length === 0) return false;
+          event.preventDefault();
+          event.stopPropagation();
+          const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+          void insertImageFilesRef.current(imageFiles, coords?.pos);
+          return true;
         },
         handleKeyDown: (_view, event) => {
           if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -291,6 +478,124 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       [editor]
     );
 
+    const handleOpenLink = useCallback(
+      async (rawUrl: string) => {
+        const ok = await openDocumentLinkInBrowser(rawUrl);
+        if (!ok) {
+          onNotify?.('无法打开该链接，仅支持 http / https / mailto 协议');
+        }
+      },
+      [onNotify]
+    );
+    handleOpenLinkRef.current = handleOpenLink;
+
+    const insertImageFiles = useCallback(
+      async (files: Blob[], dropPos?: number) => {
+        if (!editor || files.length === 0) return;
+        setImageBusy(true);
+        try {
+          const nodes: Array<{ type: 'image'; attrs: { src: string; alt: string } }> = [];
+          for (const file of files) {
+            const dataUrl = await readImageFileToDataUrl(file);
+            if (!isValidImageSrc(dataUrl)) continue;
+            const rawName = 'name' in file && typeof (file as File).name === 'string' ? (file as File).name : '';
+            const alt = rawName ? rawName.replace(/\.[^.]+$/, '') : '图片';
+            nodes.push({ type: 'image', attrs: { src: dataUrl, alt } });
+          }
+          if (nodes.length === 0) {
+            onNotify?.('未检测到可插入的有效图片');
+            return;
+          }
+          if (typeof dropPos === 'number' && dropPos >= 0 && dropPos <= editor.state.doc.content.size) {
+            editor.chain().focus().insertContentAt(dropPos, nodes).run();
+          } else {
+            editor.chain().focus().insertContent(nodes).run();
+          }
+          onNotify?.(nodes.length > 1 ? `已插入 ${nodes.length} 张图片` : '已插入图片');
+        } catch {
+          onNotify?.('读取图片失败，请检查图片格式后重试');
+        } finally {
+          setImageBusy(false);
+        }
+      },
+      [editor, onNotify]
+    );
+    insertImageFilesRef.current = insertImageFiles;
+
+    const openImageModal = useCallback(() => {
+      setImageUrlInput('');
+      setImageAltInput('');
+      setImageModalOpen(true);
+    }, []);
+
+    const handleInsertImageFromUrl = useCallback(() => {
+      if (!editor) return;
+      const src = imageUrlInput.trim();
+      if (!isValidImageSrc(src)) {
+        onNotify?.('请输入有效的图片地址（https://、http:// 或本地相对路径）');
+        return;
+      }
+      const alt = imageAltInput.trim() || '图片';
+      editor.chain().focus().setImage({ src, alt }).run();
+      setImageModalOpen(false);
+      setImageUrlInput('');
+      setImageAltInput('');
+      onNotify?.('已插入图片');
+    }, [editor, imageUrlInput, imageAltInput, onNotify]);
+
+    const openLinkModal = useCallback(
+      (presetHref?: string) => {
+        if (!editor) return;
+        const { from, to, empty } = editor.state.selection;
+        const selectedText = empty ? '' : editor.state.doc.textBetween(from, to, ' ').trim();
+        const existingHref =
+          presetHref ??
+          (editor.getAttributes('link')?.href as string | undefined) ??
+          (selectedText ? normalizeDocumentLink(selectedText) || '' : '');
+        const hasMark = Boolean(editor.isActive('link'));
+        setLinkUrlInput(existingHref || '');
+        setLinkTextInput(selectedText || '');
+        setLinkHasExisting(hasMark);
+        setLinkNeedsTextInput(empty && !hasMark);
+        setLinkModalOpen(true);
+      },
+      [editor]
+    );
+
+    const handleApplyLinkModal = useCallback(() => {
+      if (!editor) return;
+      const rawUrl = linkUrlInput.trim();
+      if (!rawUrl) {
+        if (linkHasExisting) {
+          editor.chain().focus().extendMarkRange('link').unsetLink().run();
+          onNotify?.('已取消链接');
+        }
+        setLinkModalOpen(false);
+        return;
+      }
+      const normalized = normalizeDocumentLink(rawUrl);
+      if (!normalized) {
+        onNotify?.('链接格式无效，仅支持 https://、http:// 或 mailto: 链接');
+        return;
+      }
+      if (linkNeedsTextInput) {
+        const displayText = linkTextInput.trim() || normalized;
+        editor
+          .chain()
+          .focus()
+          .insertContent({
+            type: 'text',
+            text: displayText,
+            marks: [{ type: 'link', attrs: { href: normalized } }],
+          })
+          .run();
+      } else {
+        editor.chain().focus().extendMarkRange('link').setLink({ href: normalized }).run();
+      }
+      setLinkModalOpen(false);
+      onNotify?.('已更新链接');
+    }, [editor, linkUrlInput, linkTextInput, linkHasExisting, linkNeedsTextInput, onNotify]);
+
     const runCommand = useCallback(
       (
         cmd: MarkdownEditCommand,
@@ -336,19 +641,11 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             chain.toggleTaskList().run();
             break;
           case 'link': {
-            const existing = editor.getAttributes('link').href as string | undefined;
-            if (existing) {
-              chain.unsetLink().run();
-            } else {
-              chain
-                .extendMarkRange('link')
-                .setLink({ href: 'https://example.com' })
-                .run();
-            }
+            openLinkModal();
             break;
           }
           case 'image':
-            chain.setImage({ src: '/icon.svg', alt: '插图' }).run();
+            openImageModal();
             break;
           case 'hr':
             chain.setHorizontalRule().run();
@@ -373,7 +670,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             break;
         }
       },
-      [editor]
+      [editor, openLinkModal, openImageModal]
     );
 
     useImperativeHandle(
@@ -432,6 +729,15 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           category: '基础排版',
           icon: <Heading2 className="w-4 h-4" />,
           run: () => runCommand('h2'),
+        },
+        {
+          id: 'slash-image',
+          title: '插入图片',
+          description: '上传本地图片或输入图片链接，也支持 Ctrl+V 粘贴截图',
+          keywords: ['image', 'img', 'pic', 'photo', '图片', '插图', '截图'],
+          category: '基础排版',
+          icon: <ImagePlus className="w-4 h-4" />,
+          run: () => runCommand('image'),
         },
         {
           id: 'slash-table',
@@ -537,6 +843,27 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       async (plainTextOnly: boolean) => {
         if (!editor) return;
         try {
+          // Check clipboard for image items first when doing a rich paste
+          if (!plainTextOnly && typeof navigator.clipboard?.read === 'function') {
+            try {
+              const clipboardItems = await navigator.clipboard.read();
+              const imageBlobs: Blob[] = [];
+              for (const item of clipboardItems) {
+                const imgType = item.types.find((t) => t.startsWith('image/'));
+                if (imgType) {
+                  const blob = await item.getType(imgType);
+                  if (blob) imageBlobs.push(blob);
+                }
+              }
+              if (imageBlobs.length > 0) {
+                await insertImageFiles(imageBlobs);
+                return;
+              }
+            } catch {
+              // Fall back to reading clipboard text if image read is unavailable
+            }
+          }
+
           if (!navigator.clipboard?.readText) {
             onNotify?.('当前环境不支持直接读取剪贴板，请使用 Ctrl+V');
             return;
@@ -552,7 +879,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           onNotify?.('读取剪贴板受限，请直接使用 Ctrl+V 粘贴');
         }
       },
-      [editor, insertMarkdownAtCursor, onNotify]
+      [editor, insertImageFiles, insertMarkdownAtCursor, onNotify]
     );
 
     const handleEditorContextMenu = useCallback(
@@ -654,6 +981,93 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                       .chain()
                       .focus()
                       .deleteRange({ from: mermaidPos, to: mermaidPos + mermaidSize })
+                      .run();
+                  },
+                },
+              ],
+            });
+            return;
+          }
+        }
+
+        // 1b. Image node context
+        const imgEl = targetEl?.closest('img') as HTMLImageElement | null;
+        if (imgEl) {
+          let foundPos = -1;
+          let foundSize = 0;
+          let foundSrc = imgEl.getAttribute('src') || '';
+          try {
+            const rawPos = editor.view.posAtDOM(imgEl, 0);
+            for (const probe of [rawPos, rawPos - 1, rawPos + 1]) {
+              if (probe >= 0 && probe <= editor.state.doc.content.size) {
+                const node = editor.state.doc.nodeAt(probe);
+                if (node && node.type.name === 'image') {
+                  foundPos = probe;
+                  foundSize = node.nodeSize;
+                  foundSrc = String(node.attrs.src || foundSrc);
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Fallback below
+          }
+
+          if (foundPos >= 0) {
+            const imgPos = foundPos;
+            const imgSize = foundSize;
+            const imgSrc = foundSrc;
+            const openableImgUrl = normalizeDocumentLink(imgSrc);
+            setCtxMenu({
+              open: true,
+              x: e.clientX,
+              y: e.clientY,
+              items: [
+                { type: 'header', id: 'hdr-img', label: '图片操作' },
+                ...(openableImgUrl
+                  ? [
+                      {
+                        type: 'action' as const,
+                        id: 'img-open-browser',
+                        label: '在默认浏览器中打开图片',
+                        icon: <ExternalLink className="w-3.5 h-3.5" />,
+                        onClick: () => void handleOpenLink(openableImgUrl),
+                      },
+                    ]
+                  : []),
+                {
+                  type: 'action',
+                  id: 'img-copy-src',
+                  label: imgSrc.startsWith('data:') ? '复制图片 Data URL' : '复制图片地址',
+                  icon: <Copy className="w-3.5 h-3.5" />,
+                  onClick: () => void writeClipboardSafe(imgSrc, '已复制图片地址'),
+                },
+                {
+                  type: 'action',
+                  id: 'img-insert-below',
+                  label: '在下方新建段落',
+                  icon: <CornerDownLeft className="w-3.5 h-3.5" />,
+                  onClick: () => {
+                    editor
+                      .chain()
+                      .focus()
+                      .insertContentAt(imgPos + imgSize, { type: 'paragraph' })
+                      .setTextSelection(imgPos + imgSize + 1)
+                      .run();
+                  },
+                },
+                { type: 'separator', id: 'sep-img' },
+                {
+                  type: 'action',
+                  id: 'img-delete',
+                  label: '删除图片',
+                  danger: true,
+                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                  onClick: () => {
+                    editor
+                      .chain()
+                      .focus()
+                      .deleteRange({ from: imgPos, to: imgPos + imgSize })
                       .run();
                   },
                 },
@@ -840,6 +1254,63 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           return;
         }
 
+        // Detect link under right-click target / cursor for quick external open & edit actions
+        const linkAnchor = targetEl?.closest('a[href]') as HTMLAnchorElement | null;
+        const ctxLinkRaw =
+          linkAnchor?.getAttribute('href') ||
+          (editor.getAttributes('link')?.href as string | undefined) ||
+          (() => {
+            const { $from } = editor.state.selection;
+            const blockText = $from.parent.textBetween(
+              0,
+              $from.parent.content.size,
+              undefined,
+              '\ufffc'
+            );
+            return extractUrlAtOffset(blockText, $from.parentOffset) || '';
+          })();
+        const ctxLinkHref = normalizeDocumentLink(ctxLinkRaw);
+        const ctxLinkFromMark = Boolean(linkAnchor || editor.isActive('link'));
+        const linkContextEntries: ContextMenuEntry[] = ctxLinkHref
+          ? [
+              {
+                type: 'action',
+                id: 'link-open-ext',
+                label: '在默认浏览器中打开链接',
+                shortcut: 'Ctrl+点击',
+                icon: <ExternalLink className="w-3.5 h-3.5" />,
+                onClick: () => void handleOpenLink(ctxLinkHref),
+              },
+              {
+                type: 'action',
+                id: 'link-copy-href',
+                label: '复制链接地址',
+                icon: <Copy className="w-3.5 h-3.5" />,
+                onClick: () => void writeClipboardSafe(ctxLinkHref, '已复制链接地址'),
+              },
+              {
+                type: 'action',
+                id: 'link-edit',
+                label: '编辑链接',
+                icon: <Pencil className="w-3.5 h-3.5" />,
+                onClick: () => openLinkModal(ctxLinkHref),
+              },
+              ...(ctxLinkFromMark
+                ? [
+                    {
+                      type: 'action' as const,
+                      id: 'link-unset',
+                      label: '取消链接',
+                      icon: <Unlink className="w-3.5 h-3.5" />,
+                      onClick: () =>
+                        editor.chain().focus().extendMarkRange('link').unsetLink().run(),
+                    },
+                  ]
+                : []),
+              { type: 'separator', id: 'sep-link-ctx' },
+            ]
+          : [];
+
         // 4. Text selection context (Format strip + Clipboard + Copy as Markdown + Convert + Find)
         if (!empty) {
           const copySelectedAsMarkdown = () => {
@@ -861,6 +1332,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             x: e.clientX,
             y: e.clientY,
             items: [
+              ...linkContextEntries,
               {
                 type: 'format-strip',
                 id: 'sel-fmt-strip',
@@ -1050,6 +1522,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
 
         // 5. Empty caret / normal paragraph context
         const caretItems: ContextMenuEntry[] = [
+          ...linkContextEntries,
           {
             type: 'action',
             id: 'caret-paste',
@@ -1081,6 +1554,13 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             label: '快速插入',
             icon: <Plus className="w-3.5 h-3.5" />,
             children: [
+              {
+                type: 'action',
+                id: 'ins-image',
+                label: '插入图片（本地 / 链接）',
+                icon: <ImagePlus className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('image'),
+              },
               {
                 type: 'action',
                 id: 'ins-table',
@@ -1237,11 +1717,85 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         pluginContext,
         writeClipboardSafe,
         pasteFromClipboard,
+        handleOpenLink,
+        openLinkModal,
       ]
     );
 
     return (
-      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div
+        className={`relative flex-1 min-h-0 flex flex-col overflow-hidden${ctrlLinkMode ? ' md-ctrl-link-mode' : ''}`}
+      >
+        {/* Contextual Link Action Bar — tap/select any link on mobile or desktop to jump, copy, or edit */}
+        {activeLink && editor && (
+          <div
+            role="toolbar"
+            aria-label="链接快捷操作栏"
+            className="flex items-center gap-1.5 px-3 sm:px-4 py-1.5 text-xs overflow-x-auto shrink-0 no-print"
+            style={{
+              backgroundColor: 'var(--md-surface)',
+              borderBottom: '1px solid var(--md-border)',
+            }}
+          >
+            <Link2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--md-accent)' }} />
+            <span
+              className="truncate max-w-[160px] sm:max-w-[340px] font-mono text-[11px]"
+              style={{ color: 'var(--md-muted)' }}
+              title={activeLink.href}
+            >
+              {activeLink.href}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleOpenLink(activeLink.href)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-white font-medium cursor-pointer whitespace-nowrap shrink-0"
+              style={{ backgroundColor: 'var(--md-accent)' }}
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>打开链接</span>
+              <span className="hidden md:inline opacity-80 text-[10px]">(Ctrl+点击)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void writeClipboardSafe(activeLink.href, '已复制链接地址')}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>复制</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openLinkModal(activeLink.href)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
+              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>编辑</span>
+            </button>
+            {activeLink.fromMark && (
+              <button
+                type="button"
+                onClick={() => editor.chain().focus().extendMarkRange('link').unsetLink().run()}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-red-600 dark:text-red-400 cursor-pointer whitespace-nowrap shrink-0"
+                style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+              >
+                <Unlink className="w-3.5 h-3.5" />
+                <span>取消链接</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveLink(null)}
+              aria-label="关闭链接操作栏"
+              className="ml-auto p-1 rounded-md cursor-pointer shrink-0 opacity-70 hover:opacity-100"
+              style={{ color: 'var(--md-muted)' }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Contextual Table Editing Bar — appears cleanly whenever cursor is inside a table */}
         {inTable && editor && (
           <div
@@ -1418,6 +1972,300 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                     );
                   })
                 )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Insert Image Modal (Local Upload + Image URL) */}
+        {imageModalOpen && (
+          <div
+            role="dialog"
+            aria-label="插入图片"
+            className="fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/35"
+            onClick={() => setImageModalOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl shadow-2xl overflow-hidden"
+              style={{
+                backgroundColor: 'var(--md-bg)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-text)',
+              }}
+            >
+              <div
+                className="px-4 py-3 flex items-center justify-between"
+                style={{ borderBottom: '1px solid var(--md-border)' }}
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <ImagePlus className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />
+                  <span>插入图片</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setImageModalOpen(false)}
+                  aria-label="关闭插入图片弹窗"
+                  className="p-1 rounded-md cursor-pointer opacity-70 hover:opacity-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 space-y-4">
+                <div>
+                  <input
+                    ref={imageFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = e.target.files ? Array.from(e.target.files) : [];
+                      e.target.value = '';
+                      if (picked.length > 0) {
+                        setImageModalOpen(false);
+                        void insertImageFiles(picked);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={imageBusy}
+                    onClick={() => imageFileInputRef.current?.click()}
+                    className="w-full py-4 px-3 rounded-xl border border-dashed flex flex-col items-center justify-center gap-1.5 text-xs transition-colors cursor-pointer hover:opacity-90"
+                    style={{
+                      backgroundColor: 'var(--md-surface)',
+                      borderColor: 'var(--md-border)',
+                    }}
+                  >
+                    <Upload className="w-5 h-5" style={{ color: 'var(--md-accent)' }} />
+                    <span className="font-medium">
+                      {imageBusy ? '正在处理图片...' : '点击选择本地图片文件（支持多选）'}
+                    </span>
+                    <span className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                      支持 PNG / JPG / WebP / GIF，自动适度压缩以适配本地与云端存储
+                    </span>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                  <span className="flex-1 h-px" style={{ backgroundColor: 'var(--md-border)' }} />
+                  <span>或输入网络图片链接</span>
+                  <span className="flex-1 h-px" style={{ backgroundColor: 'var(--md-border)' }} />
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="block text-xs font-medium mb-1">图片地址 (URL)</label>
+                    <input
+                      type="url"
+                      value={imageUrlInput}
+                      onChange={(e) => setImageUrlInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleInsertImageFromUrl();
+                        } else if (e.key === 'Escape') {
+                          setImageModalOpen(false);
+                        }
+                      }}
+                      placeholder="https://example.com/photo.png"
+                      className="w-full px-3 py-2 rounded-lg text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--md-surface)',
+                        border: '1px solid var(--md-border)',
+                        color: 'var(--md-text)',
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium mb-1">图片说明 (可选)</label>
+                    <input
+                      type="text"
+                      value={imageAltInput}
+                      onChange={(e) => setImageAltInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleInsertImageFromUrl();
+                        } else if (e.key === 'Escape') {
+                          setImageModalOpen(false);
+                        }
+                      }}
+                      placeholder="例如：架构示意图"
+                      className="w-full px-3 py-2 rounded-lg text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--md-surface)',
+                        border: '1px solid var(--md-border)',
+                        color: 'var(--md-text)',
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <p className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                  提示：在正文中可直接按 <kbd className="px-1 py-0.5 rounded border" style={{ borderColor: 'var(--md-border)' }}>Ctrl+V</kbd> 粘贴剪贴板截图，或直接拖入本地图片文件。
+                </p>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setImageModalOpen(false)}
+                    className="px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--md-surface)',
+                      border: '1px solid var(--md-border)',
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleInsertImageFromUrl}
+                    disabled={!imageUrlInput.trim()}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer disabled:opacity-45"
+                    style={{ backgroundColor: 'var(--md-accent)' }}
+                  >
+                    插入链接图片
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Insert / Edit Link Modal */}
+        {linkModalOpen && (
+          <div
+            role="dialog"
+            aria-label="编辑超链接"
+            className="fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/35"
+            onClick={() => setLinkModalOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl shadow-2xl overflow-hidden"
+              style={{
+                backgroundColor: 'var(--md-bg)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-text)',
+              }}
+            >
+              <div
+                className="px-4 py-3 flex items-center justify-between"
+                style={{ borderBottom: '1px solid var(--md-border)' }}
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <Link2 className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />
+                  <span>{linkHasExisting ? '编辑超链接' : '插入超链接'}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLinkModalOpen(false)}
+                  aria-label="关闭链接弹窗"
+                  className="p-1 rounded-md cursor-pointer opacity-70 hover:opacity-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 space-y-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">链接地址 (URL)</label>
+                  <input
+                    type="url"
+                    autoFocus
+                    value={linkUrlInput}
+                    onChange={(e) => setLinkUrlInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleApplyLinkModal();
+                      } else if (e.key === 'Escape') {
+                        setLinkModalOpen(false);
+                      }
+                    }}
+                    placeholder="https://example.com"
+                    className="w-full px-3 py-2 rounded-lg text-xs outline-none font-mono"
+                    style={{
+                      backgroundColor: 'var(--md-surface)',
+                      border: '1px solid var(--md-border)',
+                      color: 'var(--md-text)',
+                    }}
+                  />
+                </div>
+
+                {linkNeedsTextInput && (
+                  <div>
+                    <label className="block text-xs font-medium mb-1">显示文字 (可选)</label>
+                    <input
+                      type="text"
+                      value={linkTextInput}
+                      onChange={(e) => setLinkTextInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleApplyLinkModal();
+                        } else if (e.key === 'Escape') {
+                          setLinkModalOpen(false);
+                        }
+                      }}
+                      placeholder="留空则直接显示网址"
+                      className="w-full px-3 py-2 rounded-lg text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--md-surface)',
+                        border: '1px solid var(--md-border)',
+                        color: 'var(--md-text)',
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  {linkHasExisting ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        editor?.chain().focus().extendMarkRange('link').unsetLink().run();
+                        setLinkModalOpen(false);
+                        onNotify?.('已取消链接');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs text-red-600 dark:text-red-400 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--md-surface)',
+                        border: '1px solid var(--md-border)',
+                      }}
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                      <span>取消链接</span>
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLinkModalOpen(false)}
+                      className="px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--md-surface)',
+                        border: '1px solid var(--md-border)',
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleApplyLinkModal}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer"
+                      style={{ backgroundColor: 'var(--md-accent)' }}
+                    >
+                      确定
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

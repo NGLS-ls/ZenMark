@@ -8,7 +8,7 @@ const {
   downloadAndApplyUpdate,
   openExternalUrl,
 } = require('./updater.cjs');
-const { extractMarkdownFileArgs } = require('./updaterCore.cjs');
+const { extractMarkdownFileArgs, isSafeDocumentLink } = require('./updaterCore.cjs');
 
 let mainWindow = null;
 let rendererReady = false;
@@ -99,6 +99,15 @@ function createWindow() {
 
   mainWindow = win;
 
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeDocumentLink(url)) {
+      const trimmed = String(url).trim();
+      const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
+      void shell.openExternal(normalized);
+    }
+    return { action: 'deny' };
+  });
+
   win.webContents.on('did-start-loading', () => {
     if (mainWindow === win) {
       rendererReady = false;
@@ -168,6 +177,16 @@ ipcMain.handle('shell:showItemInFolder', async (_event, rawPath) => {
   } catch {
     return false;
   }
+});
+
+ipcMain.handle('shell:openDocumentLink', async (_event, rawUrl) => {
+  if (!isSafeDocumentLink(rawUrl)) {
+    throw new Error('安全策略拦截：仅允许通过浏览器打开 http://、https:// 或 mailto: 链接。');
+  }
+  const trimmed = String(rawUrl).trim();
+  const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
+  await shell.openExternal(normalized);
+  return true;
 });
 
 // ==================== GitHub Online Updater IPC ====================

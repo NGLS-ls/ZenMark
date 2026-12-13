@@ -188,12 +188,32 @@ function verifyPeMagicHeader(buf) {
 }
 
 /**
- * Strict external URL allowlist: only permits `https://github.com/`.
+ * Strict external URL allowlist for updater: only permits `https://github.com/`.
  */
 function isAllowedExternalUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
     return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safe URL validator for user-authored Markdown links opened in the default browser.
+ * Strictly permits http:, https:, and mailto: while blocking file:, javascript:, cmd:, etc.
+ */
+function isSafeDocumentLink(rawUrl) {
+  try {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return false;
+    const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
+    const parsed = new URL(normalized);
+    return (
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'http:' ||
+      parsed.protocol === 'mailto:'
+    );
   } catch {
     return false;
   }
@@ -459,6 +479,7 @@ module.exports = {
   parseSha256ForAsset,
   verifyPeMagicHeader,
   isAllowedExternalUrl,
+  isSafeDocumentLink,
   formatErrorChain,
   escapePsSingleQuoted,
   buildWindowsPsLauncherArgs,
