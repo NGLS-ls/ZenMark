@@ -27,6 +27,7 @@ const electronCore = require('../../electron/updaterCore.cjs') as {
   verifyPeMagicHeader: (buf: Buffer) => boolean;
   isAllowedExternalUrl: (rawUrl: string) => boolean;
   formatErrorChain: (err: unknown) => string;
+  buildWindowsPsLauncherArgs: (psExe: string, scriptPath: string) => string[];
   buildWindowsSwapScript: (opts: {
     pid: number;
     targetExe: string;
@@ -169,7 +170,18 @@ test('buildWindowsNsisUpdateScript and extractMarkdownFileArgs handle NSIS silen
   const nsisText = nsisBuf.subarray(3).toString('utf8');
   assert.match(nsisText, /\$OldPid = 8888/);
   assert.match(nsisText, /ArgumentList '\/S' -Wait -PassThru/);
+  assert.match(nsisText, /\$TargetProcName = 'MoJian-Markdown'/);
+  assert.match(nsisText, /apply-update\.log/);
   assert.match(nsisText, /O''Brien/);
+
+  const launcherArgs = electronCore.buildWindowsPsLauncherArgs(
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    "C:\\Users\\O'Brien\\墨简\\apply-update.ps1"
+  );
+  assert.equal(launcherArgs[0], '/d');
+  assert.equal(launcherArgs[1], '/s');
+  assert.equal(launcherArgs[2], '/c');
+  assert.match(launcherArgs[3], /^"start "" \/min ".*powershell\.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ".*apply-update\.ps1""$/);
 
   const extracted = electronCore.extractMarkdownFileArgs(
     [

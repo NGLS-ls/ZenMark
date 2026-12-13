@@ -182,6 +182,11 @@ ipcMain.handle('updater:downloadAndApply', async () => {
   };
 
   const cleanupBeforeExit = () => {
+    try {
+      app.releaseSingleInstanceLock();
+    } catch {
+      // Ignore release errors
+    }
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
         win.destroy();

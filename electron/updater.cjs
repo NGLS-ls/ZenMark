@@ -13,6 +13,7 @@ const {
   verifyPeMagicHeader,
   isAllowedExternalUrl,
   formatErrorChain,
+  buildWindowsPsLauncherArgs,
   buildWindowsSwapScript,
   buildWindowsNsisUpdateScript,
   sanitizeSettingsForRenderer,
@@ -530,15 +531,17 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
         });
     fs.writeFileSync(scriptPath, scriptBuffer);
 
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      }
-    );
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const cmdExe = path.join(sysRoot, 'System32', 'cmd.exe');
+    const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const launcherArgs = buildWindowsPsLauncherArgs(psExe, scriptPath);
+
+    const child = spawn(cmdExe, launcherArgs, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
     child.unref();
 
     emitProgress({

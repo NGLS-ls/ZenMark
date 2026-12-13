@@ -238,6 +238,18 @@ function escapePsSingleQuoted(value) {
 }
 
 /**
+ * Build cmd.exe verbatim arguments to spawn PowerShell 5.1 cleanly detached from Node/Electron.
+ * NOTE: Direct `spawn('powershell.exe', ..., { detached: true })` sets DETACHED_PROCESS in libuv,
+ * causing Windows PowerShell 5.1 to exit silently with code 0 without executing `-File`.
+ */
+function buildWindowsPsLauncherArgs(psExe, scriptPath) {
+  const safePs = String(psExe || '').replace(/"/g, '');
+  const safeScript = String(scriptPath || '').replace(/"/g, '');
+  const inner = `start "" /min "${safePs}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "${safeScript}"`;
+  return ['/d', '/s', '/c', `"${inner}"`];
+}
+
+/**
  * Build Windows PowerShell 5.1 UTF-8 BOM atomic `.bak` hot-swap & auto-rollback script.
  */
 function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
@@ -246,19 +258,33 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
   const escapedStaged = escapePsSingleQuoted(stagedExe);
   const escapedBackup = escapePsSingleQuoted(`${targetExe}.bak`);
   const escapedWorkDir = escapePsSingleQuoted(workDir);
+  const procName = escapePsSingleQuoted(path.win32.basename(targetExe, path.win32.extname(targetExe)));
 
   const scriptBody = [
     "$ErrorActionPreference = 'Stop'",
     `$OldPid = ${safePid}`,
     `$TargetExe = '${escapedTarget}'`,
+    `$TargetProcName = '${procName}'`,
     `$StagedExe = '${escapedStaged}'`,
     `$BackupExe = '${escapedBackup}'`,
     `$WorkDir = '${escapedWorkDir}'`,
+    "$LogFile = Join-Path (Split-Path -Parent $PSCommandPath) 'apply-update.log'",
+    'function Write-Log([string]$msg) {',
+    '    try { Add-Content -LiteralPath $LogFile -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 } catch {}',
+    '}',
+    'Write-Log "Portable swap started. OldPid=$OldPid Target=$TargetExe"',
     '',
     'for ($i = 0; $i -lt 40; $i++) {',
     '    if ($OldPid -le 0 -or -not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }',
     '    Start-Sleep -Milliseconds 500',
     '}',
+    'for ($i = 0; $i -lt 10; $i++) {',
+    '    $alive = @(Get-Process -Name $TargetProcName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $TargetExe })',
+    '    if ($alive.Count -eq 0) { break }',
+    '    if ($i -ge 6) { $alive | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {} } }',
+    '    Start-Sleep -Milliseconds 500',
+    '}',
+    'Start-Sleep -Milliseconds 600',
     '',
     'if (Test-Path -LiteralPath $TargetExe) {',
     '    Copy-Item -LiteralPath $TargetExe -Destination $BackupExe -Force',
@@ -276,6 +302,7 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
     '}',
     '',
     'if (-not $replaced) {',
+    '    Write-Log "Overwrite failed, rolling back .bak"',
     '    if (Test-Path -LiteralPath $BackupExe) {',
     '        try { Copy-Item -LiteralPath $BackupExe -Destination $TargetExe -Force } catch {}',
     '    }',
@@ -283,6 +310,7 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
     '}',
     '',
     'try { Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue } catch {}',
+    'Write-Log "Launching updated app"',
     'Start-Process -FilePath $TargetExe -WorkingDirectory $WorkDir',
     'try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}',
     '',
@@ -299,27 +327,75 @@ function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir })
   const escapedInstaller = escapePsSingleQuoted(installerExe);
   const escapedTarget = escapePsSingleQuoted(targetExe);
   const escapedWorkDir = escapePsSingleQuoted(workDir);
+  const procName = escapePsSingleQuoted(path.win32.basename(targetExe, path.win32.extname(targetExe)));
 
   const scriptBody = [
     "$ErrorActionPreference = 'Stop'",
     `$OldPid = ${safePid}`,
     `$InstallerExe = '${escapedInstaller}'`,
     `$TargetExe = '${escapedTarget}'`,
+    `$TargetProcName = '${procName}'`,
     `$WorkDir = '${escapedWorkDir}'`,
+    "$LogFile = Join-Path (Split-Path -Parent $PSCommandPath) 'apply-update.log'",
+    'function Write-Log([string]$msg) {',
+    '    try { Add-Content -LiteralPath $LogFile -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 } catch {}',
+    '}',
+    'Write-Log "NSIS upgrade started. OldPid=$OldPid Installer=$InstallerExe Target=$TargetExe"',
     '',
+    '# 1. Wait for main process exit',
     'for ($i = 0; $i -lt 40; $i++) {',
     '    if ($OldPid -le 0 -or -not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }',
     '    Start-Sleep -Milliseconds 500',
     '}',
     '',
-    '$proc = Start-Process -FilePath $InstallerExe -ArgumentList \'/S\' -Wait -PassThru',
-    'if ($proc.ExitCode -ne 0) {',
-    '    exit $proc.ExitCode',
+    '# 2. Wait for all Electron helper/GPU/renderer child processes in TargetExe to exit',
+    'for ($i = 0; $i -lt 16; $i++) {',
+    '    $alive = @(Get-Process -Name $TargetProcName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $TargetExe })',
+    '    if ($alive.Count -eq 0) { break }',
+    '    if ($i -ge 8) {',
+    '        Write-Log "Force stopping lingering Electron helper processes: $($alive.Count)"',
+    '        $alive | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {} }',
+    '    }',
+    '    Start-Sleep -Milliseconds 500',
+    '}',
+    'Start-Sleep -Milliseconds 800',
+    '',
+    '# 3. Run NSIS silent in-place upgrade with retry (absorbs transient AV/file lock)',
+    '$exitCode = -1',
+    'for ($attempt = 1; $attempt -le 3; $attempt++) {',
+    '    Write-Log "Running NSIS installer attempt $attempt"',
+    '    try {',
+    '        $proc = Start-Process -FilePath $InstallerExe -ArgumentList \'/S\' -Wait -PassThru',
+    '        $exitCode = if ($null -ne $proc) { $proc.ExitCode } else { -1 }',
+    '        Write-Log "NSIS attempt $attempt finished with exitCode=$exitCode"',
+    '        if ($exitCode -eq 0) { break }',
+    '    } catch {',
+    '        Write-Log "NSIS attempt $attempt threw: $($_.Exception.Message)"',
+    '    }',
+    '    Start-Sleep -Milliseconds 1500',
     '}',
     '',
-    'try { Remove-Item -LiteralPath $InstallerExe -Force -ErrorAction SilentlyContinue } catch {}',
+    'if ($exitCode -ne 0) {',
+    '    Write-Log "NSIS upgrade aborted with exitCode=$exitCode"',
+    '    exit $exitCode',
+    '}',
+    '',
+    'for ($attempt = 0; $attempt -lt 10; $attempt++) {',
+    '    try {',
+    '        if (Test-Path -LiteralPath $InstallerExe) {',
+    '            Remove-Item -LiteralPath $InstallerExe -Force -ErrorAction Stop',
+    '        }',
+    '        break',
+    '    } catch {',
+    '        Start-Sleep -Milliseconds 300',
+    '    }',
+    '}',
+    '',
     'if (Test-Path -LiteralPath $TargetExe) {',
+    '    Write-Log "Relaunching updated app: $TargetExe"',
     '    Start-Process -FilePath $TargetExe -WorkingDirectory $WorkDir',
+    '} else {',
+    '    Write-Log "TargetExe not found after install: $TargetExe"',
     '}',
     'try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}',
     '',
@@ -385,6 +461,7 @@ module.exports = {
   isAllowedExternalUrl,
   formatErrorChain,
   escapePsSingleQuoted,
+  buildWindowsPsLauncherArgs,
   buildWindowsSwapScript,
   buildWindowsNsisUpdateScript,
   extractMarkdownFileArgs,
