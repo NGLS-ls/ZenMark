@@ -177,11 +177,16 @@ test('buildWindowsNsisUpdateScript and extractMarkdownFileArgs handle NSIS silen
       '--allow-file-access',
       '"D:\\我的笔记\\小重点.md"',
       'D:\\docs\\readme.markdown',
+      'file:///C:/Users/Test/Notes/%E5%8F%8C%E5%87%BB%E6%B5%8B%E8%AF%95.md',
       'D:\\docs\\ignore.png',
     ],
     true
   );
-  assert.deepEqual(extracted, ['D:\\我的笔记\\小重点.md', 'D:\\docs\\readme.markdown']);
+  assert.deepEqual(extracted, [
+    'D:\\我的笔记\\小重点.md',
+    'D:\\docs\\readme.markdown',
+    'C:/Users/Test/Notes/双击测试.md',
+  ]);
 });
 
 test('verifyPeMagicHeader, formatErrorChain, and sanitizeSettingsForRenderer enforce security invariants', () => {

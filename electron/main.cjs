@@ -38,7 +38,10 @@ function enqueueOrDispatchFile(rawFilePath) {
   if (rendererReady && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('file:opened', payload);
   } else {
-    const existingIdx = pendingOpenedFiles.findIndex((item) => item.filePath === payload.filePath);
+    const normalized = payload.filePath.toLowerCase();
+    const existingIdx = pendingOpenedFiles.findIndex(
+      (item) => item.filePath.toLowerCase() === normalized
+    );
     if (existingIdx >= 0) {
       pendingOpenedFiles[existingIdx] = payload;
     } else {
@@ -95,6 +98,12 @@ function createWindow() {
   });
 
   mainWindow = win;
+
+  win.webContents.on('did-start-loading', () => {
+    if (mainWindow === win) {
+      rendererReady = false;
+    }
+  });
 
   win.once('ready-to-show', () => {
     if (!win.isDestroyed()) {

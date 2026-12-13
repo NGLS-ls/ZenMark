@@ -332,14 +332,28 @@ function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir })
  * Extract Markdown file paths passed via Windows Explorer Open-With / double-click argv.
  */
 function extractMarkdownFileArgs(argv, isPackaged) {
-  const list = Array.isArray(argv) ? argv.slice(isPackaged ? 1 : 2) : [];
+  const startIdx = isPackaged ? 1 : 1;
+  const list = Array.isArray(argv) ? argv.slice(startIdx) : [];
   const results = [];
   for (const rawArg of list) {
     if (typeof rawArg !== 'string') continue;
-    const trimmed = rawArg.trim().replace(/^"(.*)"$/, '$1');
-    if (!trimmed || trimmed.startsWith('-') || trimmed === '.') continue;
-    if (/\.(md|markdown|mdown|mkd|txt)$/i.test(trimmed)) {
-      results.push(trimmed);
+    let cleaned = rawArg.trim().replace(/^["'](.*)["']$/, '$1');
+    if (!cleaned || cleaned.startsWith('-') || cleaned === '.') continue;
+    if (/^file:\/\//i.test(cleaned)) {
+      try {
+        const parsed = new URL(cleaned);
+        let decodedPath = decodeURIComponent(parsed.pathname || '');
+        // Convert /C:/path -> C:/path on Windows
+        if (/^\/[a-zA-Z]:\//.test(decodedPath)) {
+          decodedPath = decodedPath.slice(1);
+        }
+        cleaned = decodedPath;
+      } catch {
+        continue;
+      }
+    }
+    if (/\.(md|markdown|mdown|mkd|txt)$/i.test(cleaned)) {
+      results.push(cleaned);
     }
   }
   return results;

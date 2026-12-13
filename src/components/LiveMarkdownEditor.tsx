@@ -121,6 +121,8 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const lastEmittedMarkdownRef = useRef<string>(markdown);
     const lastDocIdRef = useRef<string>(docId);
+    const onChangeMarkdownRef = useRef(onChangeMarkdown);
+    onChangeMarkdownRef.current = onChangeMarkdown;
 
     // Slash Command Palette state
     const [slashOpen, setSlashOpen] = useState(false);
@@ -151,6 +153,8 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       },
       [onActiveFormatChange]
     );
+    const emitFormatStateRef = useRef(emitFormatState);
+    emitFormatStateRef.current = emitFormatState;
 
     const editor = useEditor({
       extensions: [
@@ -209,11 +213,11 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       onUpdate: ({ editor: ed }) => {
         const nextMd = editorJsonToMarkdown(ed.getJSON());
         lastEmittedMarkdownRef.current = nextMd;
-        onChangeMarkdown(nextMd);
-        emitFormatState(ed);
+        onChangeMarkdownRef.current(nextMd);
+        emitFormatStateRef.current(ed);
       },
       onSelectionUpdate: ({ editor: ed }) => {
-        emitFormatState(ed);
+        emitFormatStateRef.current(ed);
       },
     });
 

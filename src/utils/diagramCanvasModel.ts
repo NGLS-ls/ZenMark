@@ -339,28 +339,30 @@ export function computeEdgePath(
 
 /**
  * Snap a dragged node's center X/Y magnetically to nearby nodes' centers for crisp straight arrows.
+ * Does NOT clamp to positive boundaries so the canvas can auto-expand freely in all 4 directions.
  */
 export function snapNodeToAlignmentGuides(
   dragged: CanvasNode,
   candidateX: number,
   candidateY: number,
   otherNodes: CanvasNode[],
-  threshold = 10
+  threshold = 8,
+  excludeIds?: ReadonlySet<string>
 ): { x: number; y: number; guideX: number | null; guideY: number | null } {
   const dw = getNodeWidth(dragged.label, dragged.shape);
   const dh = NODE_HEIGHT;
   const candCenterX = candidateX + dw / 2;
   const candCenterY = candidateY + dh / 2;
 
-  let snappedX = Math.max(20, Math.round(candidateX / 10) * 10);
-  let snappedY = Math.max(20, Math.round(candidateY / 10) * 10);
+  let snappedX = Math.round(candidateX);
+  let snappedY = Math.round(candidateY);
   let guideX: number | null = null;
   let guideY: number | null = null;
   let bestDx = threshold + 1;
   let bestDy = threshold + 1;
 
   for (const other of otherNodes) {
-    if (other.id === dragged.id) continue;
+    if (other.id === dragged.id || excludeIds?.has(other.id)) continue;
     const ow = getNodeWidth(other.label, other.shape);
     const otherCenterX = other.x + ow / 2;
     const otherCenterY = other.y + dh / 2;
@@ -368,19 +370,171 @@ export function snapNodeToAlignmentGuides(
     const dx = Math.abs(candCenterX - otherCenterX);
     if (dx <= threshold && dx < bestDx) {
       bestDx = dx;
-      snappedX = Math.max(20, Math.round(otherCenterX - dw / 2));
+      snappedX = Math.round(otherCenterX - dw / 2);
       guideX = Math.round(otherCenterX);
     }
 
     const dy = Math.abs(candCenterY - otherCenterY);
     if (dy <= threshold && dy < bestDy) {
       bestDy = dy;
-      snappedY = Math.max(20, Math.round(otherCenterY - dh / 2));
+      snappedY = Math.round(otherCenterY - dh / 2);
       guideY = Math.round(otherCenterY);
     }
   }
 
   return { x: snappedX, y: snappedY, guideX, guideY };
+}
+
+export interface CanvasBounds {
+  minX: number;
+  minY: number;
+  width: number;
+  height: number;
+}
+
+export interface SelectionRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/**
+ * Compute dynamically expanding 4-way SVG canvas bounds around all nodes so nodes are
+ * never blocked at top, left, right, or bottom borders.
+ */
+export function computeCanvasBounds(
+  nodes: CanvasNode[],
+  minWidth = 960,
+  minHeight = 520,
+  padding = 240
+): CanvasBounds {
+  if (nodes.length === 0) {
+    return { minX: 0, minY: 0, width: minWidth, height: minHeight };
+  }
+
+  let rawMinX = Number.POSITIVE_INFINITY;
+  let rawMinY = Number.POSITIVE_INFINITY;
+  let rawMaxX = Number.NEGATIVE_INFINITY;
+  let rawMaxY = Number.NEGATIVE_INFINITY;
+
+  for (const node of nodes) {
+    const w = getNodeWidth(node.label, node.shape);
+    rawMinX = Math.min(rawMinX, node.x);
+    rawMinY = Math.min(rawMinY, node.y);
+    rawMaxX = Math.max(rawMaxX, node.x + w);
+    rawMaxY = Math.max(rawMaxY, node.y + NODE_HEIGHT);
+  }
+
+  // Smoothly expand origin left/up only when nodes approach within 48px of or cross (0, 0) (zero jump cliff)
+  const leadMargin = Math.min(padding, 48);
+  const minX = rawMinX < leadMargin ? Math.floor((rawMinX - leadMargin) / 20) * 20 : 0;
+  const minY = rawMinY < leadMargin ? Math.floor((rawMinY - leadMargin) / 20) * 20 : 0;
+  const maxX = Math.max(minX + minWidth, Math.ceil((rawMaxX + padding) / 20) * 20);
+  const maxY = Math.max(minY + minHeight, Math.ceil((rawMaxY + padding) / 20) * 20);
+
+  return {
+    minX,
+    minY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+}
+
+/**
+ * Return IDs of all nodes whose bounding box intersects the marquee selection rectangle.
+ */
+export function getNodesInSelectionBox(nodes: CanvasNode[], rect: SelectionRect): string[] {
+  const left = Math.min(rect.x1, rect.x2);
+  const right = Math.max(rect.x1, rect.x2);
+  const top = Math.min(rect.y1, rect.y2);
+  const bottom = Math.max(rect.y1, rect.y2);
+
+  return nodes
+    .filter((node) => {
+      const w = getNodeWidth(node.label, node.shape);
+      const nodeRight = node.x + w;
+      const nodeBottom = node.y + NODE_HEIGHT;
+      return node.x <= right && nodeRight >= left && node.y <= bottom && nodeBottom >= top;
+    })
+    .map((n) => n.id);
+}
+
+/**
+ * Compute bounding box enclosing a group of selected nodes (for group highlight frame).
+ */
+export function getSelectionBounds(nodes: CanvasNode[], selectedIds: ReadonlySet<string>): NodeBox | null {
+  const selected = nodes.filter((n) => selectedIds.has(n.id));
+  if (selected.length === 0) return null;
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const n of selected) {
+    const w = getNodeWidth(n.label, n.shape);
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + w);
+    maxY = Math.max(maxY, n.y + NODE_HEIGHT);
+  }
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+}
+
+/**
+ * Batch-translate all selected nodes from their drag-start origin positions by (dx, dy).
+ */
+export function translateSelectedNodes(
+  nodes: CanvasNode[],
+  originPositions: ReadonlyMap<string, { x: number; y: number }>,
+  dx: number,
+  dy: number
+): CanvasNode[] {
+  const rdx = Math.round(dx);
+  const rdy = Math.round(dy);
+  return nodes.map((node) => {
+    const origin = originPositions.get(node.id);
+    if (!origin) return node;
+    return {
+      ...node,
+      x: origin.x + rdx,
+      y: origin.y + rdy,
+    };
+  });
+}
+
+/**
+ * Align a batch of selected nodes along their shared horizontal or vertical center axis.
+ */
+export function alignSelectedNodes(
+  nodes: CanvasNode[],
+  selectedIds: ReadonlySet<string>,
+  axis: 'centerX' | 'centerY'
+): CanvasNode[] {
+  const selected = nodes.filter((n) => selectedIds.has(n.id));
+  if (selected.length < 2) return nodes;
+
+  if (axis === 'centerX') {
+    const avgCenterX =
+      selected.reduce((sum, n) => sum + n.x + getNodeWidth(n.label, n.shape) / 2, 0) /
+      selected.length;
+    return nodes.map((n) => {
+      if (!selectedIds.has(n.id)) return n;
+      const w = getNodeWidth(n.label, n.shape);
+      return { ...n, x: Math.round(avgCenterX - w / 2) };
+    });
+  }
+
+  const avgCenterY =
+    selected.reduce((sum, n) => sum + n.y + NODE_HEIGHT / 2, 0) / selected.length;
+  return nodes.map((n) => {
+    if (!selectedIds.has(n.id)) return n;
+    return { ...n, y: Math.round(avgCenterY - NODE_HEIGHT / 2) };
+  });
 }
 
 /**
@@ -585,6 +739,15 @@ function formatNodeSyntax(node: CanvasNode): string {
   }
 }
 
+interface PersistedCanvasMeta {
+  v: 1;
+  r?: EdgeRouting;
+  n: Record<string, [number, number, string?]>;
+  e?: Record<string, EdgeRouting>;
+}
+
+const CANVAS_META_PREFIX = '%% mojian-canvas:';
+
 export function serializeCanvasToMermaid(state: DiagramCanvasState): string {
   const lines: string[] = [];
   const routing = state.edgeRouting || 'orthogonal';
@@ -592,6 +755,8 @@ export function serializeCanvasToMermaid(state: DiagramCanvasState): string {
     lines.push(`%%{init: {'flowchart': {'curve': 'stepAfter'}}}%%`);
   } else if (routing === 'straight') {
     lines.push(`%%{init: {'flowchart': {'curve': 'linear'}}}%%`);
+  } else {
+    lines.push(`%%{init: {'flowchart': {'curve': 'basis'}}}%%`);
   }
   lines.push(`flowchart ${state.direction}`);
 
@@ -612,6 +777,33 @@ export function serializeCanvasToMermaid(state: DiagramCanvasState): string {
       lines.push(`  ${edge.from} ${arrow} ${edge.to}`);
     }
   }
+
+  // Emit standard Mermaid node stroke styles so custom node colors render directly in document preview
+  for (const node of state.nodes) {
+    if (/^#[0-9A-Fa-f]{6}$/.test(node.color)) {
+      lines.push(`  style ${node.id} stroke:${node.color},stroke-width:2px`);
+    }
+  }
+
+  // Persist exact node positions, colors, and per-edge routing inside a standard Mermaid comment
+  const meta: PersistedCanvasMeta = {
+    v: 1,
+    r: routing,
+    n: {},
+    e: {},
+  };
+  for (const node of state.nodes) {
+    meta.n[node.id] = [Math.round(node.x), Math.round(node.y), node.color];
+  }
+  state.edges.forEach((edge, idx) => {
+    if (edge.routing && edge.routing !== routing) {
+      meta.e![`${idx}:${edge.from}->${edge.to}`] = edge.routing;
+    }
+  });
+  if (meta.e && Object.keys(meta.e).length === 0) {
+    delete meta.e;
+  }
+  lines.push(`  ${CANVAS_META_PREFIX} ${JSON.stringify(meta)}`);
 
   return lines.join('\n');
 }
@@ -642,7 +834,8 @@ function parseNodeToken(raw: string): { id: string; label?: string; shape?: Node
 }
 
 /**
- * Parse standard Mermaid flowchart/graph code back into an interactive Graphical Canvas model.
+ * Parse standard Mermaid flowchart/graph code back into an interactive Graphical Canvas model,
+ * restoring persisted node coordinates, colors, and per-edge routing when available.
  */
 export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
   const rawLines = code.trim().split('\n');
@@ -659,6 +852,9 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
       else edgeRouting = 'orthogonal';
       continue;
     }
+    if (line.startsWith('%%')) {
+      continue;
+    }
     const header = line.match(/^(?:flowchart|graph)\s+(LR|TD|TB|RL)/i);
     if (header) {
       direction = header[1].toUpperCase() === 'LR' || header[1].toUpperCase() === 'RL' ? 'LR' : 'TD';
@@ -671,8 +867,10 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
   if (headerIdx === -1) return null;
 
   const nodeMap = new Map<string, CanvasNode>();
+  const styleColors = new Map<string, string>();
   const edges: CanvasEdge[] = [];
   const palette = NODE_COLORS.map((c) => c.hex);
+  let persistedMeta: PersistedCanvasMeta | null = null;
 
   const ensureNode = (raw: string): string | null => {
     const parsed = parseNodeToken(raw);
@@ -697,7 +895,32 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
 
   for (let i = headerIdx + 1; i < rawLines.length; i++) {
     const line = rawLines[i].trim();
-    if (!line || line.startsWith('%%') || line.startsWith('style ') || line.startsWith('classDef ')) {
+    if (!line) continue;
+
+    if (line.startsWith(CANVAS_META_PREFIX)) {
+      try {
+        const parsed = JSON.parse(line.slice(CANVAS_META_PREFIX.length).trim()) as PersistedCanvasMeta;
+        if (parsed && parsed.v === 1 && parsed.n && typeof parsed.n === 'object') {
+          persistedMeta = parsed;
+          if (parsed.r === 'orthogonal' || parsed.r === 'straight' || parsed.r === 'curved') {
+            edgeRouting = parsed.r;
+          }
+        }
+      } catch {
+        // Ignore malformed layout comment
+      }
+      continue;
+    }
+
+    if (line.startsWith('style ')) {
+      const styleMatch = line.match(/^style\s+([a-zA-Z0-9_]+)\s+.*stroke:(#[0-9A-Fa-f]{6})/i);
+      if (styleMatch) {
+        styleColors.set(styleMatch[1], styleMatch[2]);
+      }
+      continue;
+    }
+
+    if (line.startsWith('%%') || line.startsWith('classDef ')) {
       continue;
     }
 
@@ -728,6 +951,192 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
   const rawNodes = Array.from(nodeMap.values());
   if (rawNodes.length === 0) return null;
 
+  // Always compute baseline auto-layout first for any nodes missing persisted coordinates
   const laidOutNodes = autoLayoutNodes(direction, rawNodes, edges);
-  return { direction, edgeRouting, nodes: laidOutNodes, edges };
+
+  const restoredNodes = laidOutNodes.map((node) => {
+    const saved = persistedMeta?.n?.[node.id];
+    const styleColor = styleColors.get(node.id);
+    if (Array.isArray(saved) && typeof saved[0] === 'number' && typeof saved[1] === 'number') {
+      return {
+        ...node,
+        x: saved[0],
+        y: saved[1],
+        color: typeof saved[2] === 'string' && saved[2] ? saved[2] : styleColor || node.color,
+      };
+    }
+    return styleColor ? { ...node, color: styleColor } : node;
+  });
+
+  const restoredEdges = edges.map((edge, idx) => {
+    const customRouting = persistedMeta?.e?.[`${idx}:${edge.from}->${edge.to}`];
+    return {
+      ...edge,
+      routing: customRouting || edgeRouting,
+    };
+  });
+
+  return { direction, edgeRouting, nodes: restoredNodes, edges: restoredEdges };
 }
+
+/**
+ * Check whether a Mermaid code block carries persisted graphical canvas layout metadata
+ * (`%% mojian-canvas: ...`) saved by the Graphical Diagram Editor.
+ */
+export function hasPersistedCanvasLayout(code: string): boolean {
+  if (!code) return false;
+  return code
+    .split('\n')
+    .some((line) => line.trim().startsWith(CANVAS_META_PREFIX));
+}
+
+function escapeSvgXml(text: string): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeSvgColor(color: string, fallback: string): string {
+  return /^#[0-9A-Fa-f]{3,8}$/.test(color) ? color : fallback;
+}
+
+export interface RenderCanvasSvgOptions {
+  isDark?: boolean;
+  idPrefix?: string;
+  padding?: number;
+}
+
+/**
+ * Deterministically render a DiagramCanvasState into a crisp, theme-aware, standalone SVG
+ * matching the exact node positions, shapes, colors, edge styles, edge routing, arrowheads,
+ * and top-layer edge labels from the Graphical Diagram Editor.
+ */
+export function renderCanvasToSvg(
+  state: DiagramCanvasState,
+  options: RenderCanvasSvgOptions = {}
+): string {
+  const isDark = Boolean(options.isDark);
+  const pad = options.padding ?? 28;
+  const safePrefix = (options.idPrefix || 'mojian-canvas').replace(/[^a-zA-Z0-9_-]/g, '');
+  const markerId = `${safePrefix}-arrow`;
+
+  const surfaceColor = `var(--md-surface, ${isDark ? '#18181B' : '#FFFFFF'})`;
+  const bgColor = `var(--md-bg, ${isDark ? '#111113' : '#FAF9F6'})`;
+  const textColor = `var(--md-text, ${isDark ? '#F4F4F5' : '#18181B'})`;
+  const edgeColor = `var(--md-muted, ${isDark ? '#94A3B8' : '#64748B'})`;
+  const borderColor = `var(--md-border, ${isDark ? '#27272A' : '#E4E4E7'})`;
+
+  const nodeMap = new Map<string, CanvasNode>();
+  const nodeWidths = new Map<string, number>();
+
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  for (const node of state.nodes) {
+    const w = getNodeWidth(node.label, node.shape);
+    nodeMap.set(node.id, node);
+    nodeWidths.set(node.id, w);
+    minX = Math.min(minX, node.x);
+    minY = Math.min(minY, node.y);
+    maxX = Math.max(maxX, node.x + w);
+    maxY = Math.max(maxY, node.y + NODE_HEIGHT);
+  }
+
+  const defaultRouting: EdgeRouting = state.edgeRouting || 'orthogonal';
+  const renderedEdges: Array<{
+    edge: CanvasEdge;
+    routing: EdgeRouting;
+    geom: ComputedEdgeGeometry;
+    labelW: number;
+  }> = [];
+
+  for (const edge of state.edges) {
+    const fromNode = nodeMap.get(edge.from);
+    const toNode = nodeMap.get(edge.to);
+    if (!fromNode || !toNode) continue;
+
+    const fw = nodeWidths.get(fromNode.id) || getNodeWidth(fromNode.label, fromNode.shape);
+    const tw = nodeWidths.get(toNode.id) || getNodeWidth(toNode.label, toNode.shape);
+    const routing = edge.routing || defaultRouting;
+    const geom = computeEdgePath(
+      { x: fromNode.x, y: fromNode.y, width: fw, height: NODE_HEIGHT },
+      { x: toNode.x, y: toNode.y, width: tw, height: NODE_HEIGHT },
+      routing,
+      state.direction
+    );
+
+    for (const wp of geom.waypoints) {
+      minX = Math.min(minX, wp.x);
+      minY = Math.min(minY, wp.y);
+      maxX = Math.max(maxX, wp.x);
+      maxY = Math.max(maxY, wp.y);
+    }
+
+    const labelW = edge.label
+      ? Math.round(
+          Array.from(edge.label).reduce(
+            (acc, ch) => acc + (ch.charCodeAt(0) > 255 ? 11.5 : 7),
+            0
+          )
+        ) + 16
+      : 0;
+
+    if (edge.label) {
+      minX = Math.min(minX, geom.labelX - labelW / 2);
+      minY = Math.min(minY, geom.labelY - 12);
+      maxX = Math.max(maxX, geom.labelX + labelW / 2);
+      maxY = Math.max(maxY, geom.labelY + 12);
+    }
+
+    renderedEdges.push({ edge, routing, geom, labelW });
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    minX = 0;
+    minY = 0;
+    maxX = 240;
+    maxY = 120;
+  }
+
+  const viewMinX = Math.floor(minX - pad);
+  const viewMinY = Math.floor(minY - pad);
+  const width = Math.max(180, Math.ceil(maxX - minX + pad * 2));
+  const height = Math.max(80, Math.ceil(maxY - minY + pad * 2));
+
+  const edgeSvgParts = renderedEdges.map(({ edge, routing, geom }) => {
+    const strokeWidth = edge.style === 'thick' ? 3 : 1.75;
+    const dashAttr = edge.style === 'dashed' ? ' stroke-dasharray="6 4"' : '';
+    return `<g data-edge-id="${escapeSvgXml(edge.id)}" data-edge-from="${escapeSvgXml(edge.from)}" data-edge-to="${escapeSvgXml(edge.to)}" data-edge-routing="${escapeSvgXml(routing)}"><path d="${geom.d}" fill="none" stroke="${edgeColor}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round"${dashAttr} marker-end="url(#${markerId})" /></g>`;
+  });
+
+  const nodeSvgParts = state.nodes.map((node) => {
+    const w = nodeWidths.get(node.id) || getNodeWidth(node.label, node.shape);
+    const h = NODE_HEIGHT;
+    const stroke = sanitizeSvgColor(node.color, '#3B82F6');
+    let shapeSvg: string;
+    if (node.shape === 'diamond') {
+      shapeSvg = `<polygon points="${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}" fill="${surfaceColor}" stroke="${stroke}" stroke-width="1.75" />`;
+    } else if (node.shape === 'database') {
+      shapeSvg = `<rect x="0" y="7" width="${w}" height="${h - 14}" rx="8" fill="${surfaceColor}" stroke="${stroke}" stroke-width="1.75" /><ellipse cx="${w / 2}" cy="9" rx="${w / 2}" ry="7" fill="${surfaceColor}" stroke="${stroke}" stroke-width="1.75" />`;
+    } else {
+      const rx = node.shape === 'pill' ? h / 2 : 10;
+      shapeSvg = `<rect x="0" y="0" width="${w}" height="${h}" rx="${rx}" fill="${surfaceColor}" stroke="${stroke}" stroke-width="1.75" />`;
+    }
+
+    return `<g data-node-id="${escapeSvgXml(node.id)}" data-node-x="${Math.round(node.x)}" data-node-y="${Math.round(node.y)}" transform="translate(${Math.round(node.x)}, ${Math.round(node.y)})">${shapeSvg}<text x="${w / 2}" y="${h / 2}" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" font-family="'Plus Jakarta Sans', 'Noto Sans SC', sans-serif" fill="${textColor}">${escapeSvgXml(node.label)}</text></g>`;
+  });
+
+  const labelSvgParts = renderedEdges
+    .filter(({ edge }) => Boolean(edge.label))
+    .map(({ edge, geom, labelW }) => {
+      return `<g transform="translate(${geom.labelX.toFixed(1)}, ${geom.labelY.toFixed(1)})"><rect x="${(-labelW / 2).toFixed(1)}" y="-11" width="${labelW}" height="22" rx="6" fill="${bgColor}" stroke="${borderColor}" /><text text-anchor="middle" dominant-baseline="central" font-size="11" font-family="'Plus Jakarta Sans', 'Noto Sans SC', sans-serif" fill="${textColor}">${escapeSvgXml(edge.label)}</text></g>`;
+    });
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" data-mojian-canvas-svg="true" viewBox="${viewMinX} ${viewMinY} ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="流程图" style="max-width:100%;height:auto;display:block;margin:0 auto;"><defs><marker id="${markerId}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${edgeColor}" /></marker></defs>${edgeSvgParts.join('')}${nodeSvgParts.join('')}${labelSvgParts.join('')}</svg>`;
+}
+

@@ -3,6 +3,11 @@ import footnotePlugin from 'markdown-it-footnote';
 import hljs from 'highlight.js';
 import katex from 'katex';
 import { computeDocStats, extractHeadings, slugifyHeading } from './docOutline';
+import {
+  hasPersistedCanvasLayout,
+  parseMermaidToCanvas,
+  renderCanvasToSvg,
+} from './diagramCanvasModel';
 
 export { computeDocStats, extractHeadings, slugifyHeading };
 
@@ -112,6 +117,13 @@ function createMarkdownParser() {
     const code = token.content;
 
     if (lang === 'mermaid') {
+      if (hasPersistedCanvasLayout(code)) {
+        const parsed = parseMermaidToCanvas(code);
+        if (parsed && parsed.nodes.length > 0) {
+          const svg = renderCanvasToSvg(parsed, { idPrefix: `mojian-export-${idx}` });
+          return `<div class="md-mermaid-block">${svg}</div>\n`;
+        }
+      }
       const encoded = encodeURIComponent(code.trim());
       return `<div class="md-mermaid-block" data-mermaid-source="${encoded}"><div class="md-mermaid-loading">正在渲染图表...</div></div>\n`;
     }

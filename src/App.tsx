@@ -147,6 +147,10 @@ function loadEnabledPluginIds(): string[] {
   }
 }
 
+function normalizeLocalPath(fp?: string): string {
+  return (fp || '').trim().replace(/\\/g, '/').toLowerCase();
+}
+
 function triggerFileDownload(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -215,6 +219,12 @@ export default function App() {
     () => docs.find((d) => d.id === activeDocId) || docs[0],
     [docs, activeDocId]
   );
+
+  // Keep synchronous refs so Electron IPC cold-start & inline diagram updates never read stale state
+  const docsRef = useRef<MarkdownDoc[]>(docs);
+  docsRef.current = docs;
+  const activeDocIdRef = useRef<string>(activeDoc?.id || activeDocId);
+  activeDocIdRef.current = activeDoc?.id || activeDocId;
 
   // Build PluginRegistry strictly from real user-installed plugins (zero mock plugins)
   const pluginRegistry = useMemo(() => {
@@ -408,17 +418,18 @@ export default function App() {
   // Document CRUD
   const updateActiveDoc = useCallback(
     (patch: Partial<MarkdownDoc>) => {
+      const targetId = activeDocIdRef.current;
       const now = Date.now();
       setDocs((prev) =>
         prev.map((d) => {
-          if (d.id !== activeDoc.id) return d;
+          if (d.id !== targetId) return d;
           const updated: MarkdownDoc = { ...d, ...patch, updatedAt: now };
           scheduleDocCloudSave(updated);
           return updated;
         })
       );
     },
-    [activeDoc?.id, scheduleDocCloudSave]
+    [scheduleDocCloudSave]
   );
 
   const handleCreateDoc = useCallback(
@@ -552,43 +563,85 @@ export default function App() {
     [activeDoc.content, updateActiveDoc, showToast]
   );
 
-  // Open local Markdown file (from Electron double-click / Open With / native dialog)
-  const openLocalMarkdownPayload = useCallback(
-    (payload: OpenedLocalMarkdownFile) => {
-      const now = Date.now();
-      const title = payload.name || '未命名文档';
-      let targetId = '';
-      setDocs((prev) => {
-        const existing = prev.find((d) => d.filePath && d.filePath === payload.filePath);
-        if (existing) {
-          targetId = existing.id;
-          return prev.map((d) =>
-            d.id === existing.id
-              ? { ...d, title, content: payload.content, updatedAt: now }
-              : d
-          );
+  // Open one or more local Markdown files (from Electron double-click / Open With / native dialog)
+  const openLocalMarkdownFiles = useCallback(
+    (payloads: OpenedLocalMarkdownFile[]) => {
+      const valid = payloads.filter((p) => p && typeof p.content === 'string');
+      if (valid.length === 0) return;
+
+      const baseNow = Date.now();
+      let workingDocs = [...docsRef.current];
+      let lastOpenedId = '';
+      let lastTitle = '未命名文档';
+
+      valid.forEach((payload, index) => {
+        const now = baseNow + index;
+        const title = payload.name || '未命名文档';
+        const normalizedIncoming = normalizeLocalPath(payload.filePath);
+        const existingIndex = normalizedIncoming
+          ? workingDocs.findIndex((d) => normalizeLocalPath(d.filePath) === normalizedIncoming)
+          : -1;
+
+        if (existingIndex >= 0) {
+          const existing = workingDocs[existingIndex];
+          const updated: MarkdownDoc = {
+            ...existing,
+            title,
+            content: payload.content,
+            filePath: payload.filePath,
+            updatedAt: now,
+          };
+          workingDocs = [
+            updated,
+            ...workingDocs.filter((d) => d.id !== existing.id),
+          ];
+          lastOpenedId = updated.id;
+        } else {
+          const created: MarkdownDoc = {
+            id: `doc-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            title,
+            folder: '本地文件',
+            pinned: false,
+            tags: [],
+            createdAt: now,
+            updatedAt: now,
+            content: payload.content,
+            filePath: payload.filePath,
+          };
+          workingDocs = [created, ...workingDocs];
+          lastOpenedId = created.id;
         }
-        const created: MarkdownDoc = {
-          id: `doc-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          title,
-          folder: '本地文件',
-          pinned: false,
-          tags: [],
-          createdAt: now,
-          updatedAt: now,
-          content: payload.content,
-          filePath: payload.filePath,
-        };
-        targetId = created.id;
-        return [created, ...prev];
+        lastTitle = title;
       });
-      if (targetId) {
-        setActiveDocId(targetId);
+
+      docsRef.current = workingDocs;
+      if (lastOpenedId) {
+        activeDocIdRef.current = lastOpenedId;
+      }
+
+      setDocs(workingDocs);
+      if (lastOpenedId) {
+        setActiveDocId(lastOpenedId);
+        try {
+          localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(workingDocs));
+          localStorage.setItem(ACTIVE_DOC_KEY, lastOpenedId);
+        } catch {
+          // Storage quota fallback
+        }
       }
       setMobileView('editor');
-      showToast(`已打开「${title}」`);
+      showToast(
+        valid.length > 1 ? `已打开 ${valid.length} 个本地文件` : `已打开「${lastTitle}」`
+      );
     },
     [showToast]
+  );
+
+  const openLocalMarkdownPayload = useCallback(
+    (payload: OpenedLocalMarkdownFile) => {
+      openLocalMarkdownFiles([payload]);
+    },
+    [openLocalMarkdownFiles]
   );
 
   // Consume cold-start & warm-start .md files opened via Windows Explorer in Electron
@@ -596,9 +649,10 @@ export default function App() {
     const desktop = window.mojianDesktop;
     if (!desktop) return;
 
+    let cancelled = false;
     void desktop.consumePendingFiles?.().then((files) => {
-      if (Array.isArray(files)) {
-        files.forEach((f) => openLocalMarkdownPayload(f));
+      if (!cancelled && Array.isArray(files) && files.length > 0) {
+        openLocalMarkdownFiles(files);
       }
     });
 
@@ -606,9 +660,10 @@ export default function App() {
       openLocalMarkdownPayload(payload);
     });
     return () => {
+      cancelled = true;
       unsub?.();
     };
-  }, [openLocalMarkdownPayload]);
+  }, [openLocalMarkdownFiles, openLocalMarkdownPayload]);
 
   const handleTriggerImport = useCallback(async () => {
     const desktop = window.mojianDesktop;

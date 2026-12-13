@@ -1,7 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlignHorizontalJustifyCenter,
+  AlignVerticalJustifyCenter,
   ArrowRight,
+  BoxSelect,
   Code2,
   Download,
   LayoutGrid,
@@ -19,19 +22,26 @@ import { DIAGRAM_TEMPLATES, generatePieFromSlices } from '../utils/diagramTempla
 import {
   NODE_COLORS,
   NODE_HEIGHT,
+  alignSelectedNodes,
   autoLayoutNodes,
   beautifyCanvasLayout,
+  computeCanvasBounds,
   computeEdgePath,
   createDefaultCanvasState,
   getNodeWidth,
+  getNodesInSelectionBox,
+  getSelectionBounds,
   parseMermaidToCanvas,
+  renderCanvasToSvg,
   serializeCanvasToMermaid,
   snapNodeToAlignmentGuides,
+  translateSelectedNodes,
   type CanvasEdge,
   type CanvasNode,
   type EdgeRouting,
   type EdgeStyle,
   type NodeShape,
+  type SelectionRect,
 } from '../utils/diagramCanvasModel';
 
 let diagramMermaidPromise: Promise<typeof import('mermaid')> | null = null;
@@ -77,17 +87,13 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   const [edgeRouting, setEdgeRouting] = useState<EdgeRouting>('orthogonal');
   const [nodes, setNodes] = useState<CanvasNode[]>(() => createDefaultCanvasState().nodes);
   const [edges, setEdges] = useState<CanvasEdge[]>(() => createDefaultCanvasState().edges);
-  const [tool, setTool] = useState<'select' | 'connect'>('select');
+  const [tool, setTool] = useState<'select' | 'marquee' | 'connect'>('select');
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>('N1');
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>(['N1']);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [zoom, setZoom] = useState<number>(1);
-  const [dragState, setDragState] = useState<{
-    nodeId: string;
-    pointerId: number;
-    offsetX: number;
-    offsetY: number;
-  } | null>(null);
+  const [isDraggingNodes, setIsDraggingNodes] = useState<boolean>(false);
+  const [marqueeRect, setMarqueeRect] = useState<SelectionRect | null>(null);
   const [alignmentGuides, setAlignmentGuides] = useState<{
     x: number | null;
     y: number | null;
@@ -115,6 +121,97 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   const [previewError, setPreviewError] = useState<string>('');
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const nodesRef = useRef<CanvasNode[]>(nodes);
+  nodesRef.current = nodes;
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+
+  const rawCanvasBounds = useMemo(() => computeCanvasBounds(nodes, 960, 520, 240), [nodes]);
+  const dragBoundsRef = useRef<{ minX: number; minY: number; maxX: number; maxY: number } | null>(null);
+  const canvasBounds = useMemo(() => {
+    if (!isDraggingNodes) {
+      dragBoundsRef.current = null;
+      return rawCanvasBounds;
+    }
+    const rawMaxX = rawCanvasBounds.minX + rawCanvasBounds.width;
+    const rawMaxY = rawCanvasBounds.minY + rawCanvasBounds.height;
+    if (!dragBoundsRef.current) {
+      dragBoundsRef.current = {
+        minX: rawCanvasBounds.minX,
+        minY: rawCanvasBounds.minY,
+        maxX: rawMaxX,
+        maxY: rawMaxY,
+      };
+      return rawCanvasBounds;
+    }
+    const nextMinX = Math.min(dragBoundsRef.current.minX, rawCanvasBounds.minX);
+    const nextMinY = Math.min(dragBoundsRef.current.minY, rawCanvasBounds.minY);
+    const nextMaxX = Math.max(dragBoundsRef.current.maxX, rawMaxX);
+    const nextMaxY = Math.max(dragBoundsRef.current.maxY, rawMaxY);
+    dragBoundsRef.current = { minX: nextMinX, minY: nextMinY, maxX: nextMaxX, maxY: nextMaxY };
+    return {
+      minX: nextMinX,
+      minY: nextMinY,
+      width: nextMaxX - nextMinX,
+      height: nextMaxY - nextMinY,
+    };
+  }, [rawCanvasBounds, isDraggingNodes]);
+  const canvasBoundsRef = useRef(canvasBounds);
+  canvasBoundsRef.current = canvasBounds;
+  const prevMinOriginRef = useRef<{ minX: number; minY: number }>({
+    minX: canvasBounds.minX,
+    minY: canvasBounds.minY,
+  });
+
+  // Compensate scroll offset whenever canvas auto-expands left or up so viewport stays rock-steady
+  useLayoutEffect(() => {
+    const prev = prevMinOriginRef.current;
+    const scroller = canvasScrollRef.current;
+    if (scroller && (prev.minX !== canvasBounds.minX || prev.minY !== canvasBounds.minY)) {
+      const dxPx = (prev.minX - canvasBounds.minX) * zoomRef.current;
+      const dyPx = (prev.minY - canvasBounds.minY) * zoomRef.current;
+      scroller.scrollLeft += dxPx;
+      scroller.scrollTop += dyPx;
+    }
+    prevMinOriginRef.current = { minX: canvasBounds.minX, minY: canvasBounds.minY };
+  }, [canvasBounds.minX, canvasBounds.minY]);
+
+  type ActiveGesture =
+    | {
+        kind: 'drag-nodes';
+        pointerId: number;
+        leadNodeId: string;
+        startSvgX: number;
+        startSvgY: number;
+        lastClientX: number;
+        lastClientY: number;
+        originPositions: Map<string, { x: number; y: number }>;
+        selectedSet: Set<string>;
+        moved: boolean;
+        toggleCandidateId?: string;
+        singleClickCollapseId?: string;
+      }
+    | {
+        kind: 'marquee';
+        pointerId: number;
+        startSvgX: number;
+        startSvgY: number;
+        additive: boolean;
+        baseSelection: string[];
+      }
+    | {
+        kind: 'pan';
+        pointerId: number;
+        startClientX: number;
+        startClientY: number;
+        startScrollLeft: number;
+        startScrollTop: number;
+        moved: boolean;
+      };
+
+  const gestureRef = useRef<ActiveGesture | null>(null);
+  const suppressCanvasClickUntilRef = useRef<number>(0);
 
   // Hydrate when opening an existing diagram from the live Markdown document
   useEffect(() => {
@@ -122,6 +219,10 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     setShowCodeDrawer(false);
     setTool('select');
     setConnectSourceId(null);
+    setMarqueeRect(null);
+    setAlignmentGuides({ x: null, y: null });
+    gestureRef.current = null;
+    setIsDraggingNodes(false);
     setZoom(typeof window !== 'undefined' && window.innerWidth < 768 ? 0.65 : 1);
 
     if (initialCode && initialCode.trim()) {
@@ -133,7 +234,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
         setEdgeRouting(parsedCanvas.edgeRouting || 'orthogonal');
         setNodes(parsedCanvas.nodes);
         setEdges(parsedCanvas.edges);
-        setSelectedNodeId(parsedCanvas.nodes[0]?.id || null);
+        setSelectedNodeIds(parsedCanvas.nodes[0]?.id ? [parsedCanvas.nodes[0].id] : []);
         setSelectedEdgeId(null);
         return;
       }
@@ -141,6 +242,40 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       if (trimmed.startsWith('sequenceDiagram')) {
         setSelectedType('sequence');
         setRawCode(trimmed);
+        // Hydrate sequence builder state from existing Mermaid sequenceDiagram
+        const aliasMap = new Map<string, string>();
+        const parsedActors: string[] = [];
+        const parsedMessages: SequenceMessageDraft[] = [];
+        const lines = trimmed.split('\n').slice(1);
+        lines.forEach((rawLine, idx) => {
+          const line = rawLine.trim();
+          const pMatch = line.match(/^(?:participant|actor)\s+([^\s]+)(?:\s+as\s+(.+))?$/i);
+          if (pMatch) {
+            const id = pMatch[1].trim();
+            const label = (pMatch[2] || id).trim();
+            aliasMap.set(id, label);
+            if (!parsedActors.includes(label)) parsedActors.push(label);
+            return;
+          }
+          const mMatch = line.match(/^([^\s-]+?)\s*(-->>|->>|-->|->)\s*([^\s:]+?)\s*:\s*(.*)$/);
+          if (mMatch) {
+            const fromLabel = aliasMap.get(mMatch[1].trim()) || mMatch[1].trim();
+            const toLabel = aliasMap.get(mMatch[3].trim()) || mMatch[3].trim();
+            if (!parsedActors.includes(fromLabel)) parsedActors.push(fromLabel);
+            if (!parsedActors.includes(toLabel)) parsedActors.push(toLabel);
+            parsedMessages.push({
+              id: `m-${idx + 1}`,
+              from: fromLabel,
+              to: toLabel,
+              text: mMatch[4].trim() || '消息',
+              dashed: mMatch[2].startsWith('--'),
+            });
+          }
+        });
+        if (parsedActors.length >= 2) {
+          setSeqActors(parsedActors);
+          setSeqMessages(parsedMessages.length > 0 ? parsedMessages : []);
+        }
       } else if (trimmed.startsWith('mindmap')) {
         setSelectedType('mindmap');
         setRawCode(trimmed);
@@ -150,6 +285,21 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       } else if (trimmed.startsWith('pie')) {
         setSelectedType('pie');
         setRawCode(trimmed);
+        const lines = trimmed.split('\n');
+        const titleLine = lines.find((l) => /^\s*title\s+/i.test(l));
+        if (titleLine) {
+          setPieTitle(titleLine.replace(/^\s*title\s+/i, '').trim());
+        }
+        const slices: Array<{ label: string; value: number }> = [];
+        lines.forEach((l) => {
+          const sMatch = l.trim().match(/^"(.+?)"\s*:\s*([0-9.]+)$/);
+          if (sMatch) {
+            slices.push({ label: sMatch[1], value: Number(sMatch[2]) || 1 });
+          }
+        });
+        if (slices.length > 0) {
+          setPieSlices(slices);
+        }
       } else if (trimmed.startsWith('classDiagram')) {
         setSelectedType('class');
         setRawCode(trimmed);
@@ -170,7 +320,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       setEdgeRouting(def.edgeRouting || 'orthogonal');
       setNodes(def.nodes);
       setEdges(def.edges);
-      setSelectedNodeId(def.nodes[0]?.id || null);
+      setSelectedNodeIds(def.nodes[0]?.id ? [def.nodes[0].id] : []);
       setSelectedEdgeId(null);
     }
   }, [open, initialCode]);
@@ -237,10 +387,267 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     };
   }, [open, selectedType, generatedMermaidCode, colorMode]);
 
-  if (!open) return null;
-
-  const selectedNode = nodes.find((n) => n.id === selectedNodeId) || null;
+  const selectedNodeSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
+  const selectedNodes = useMemo(
+    () => nodes.filter((n) => selectedNodeSet.has(n.id)),
+    [nodes, selectedNodeSet]
+  );
+  const selectedNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId) || null;
+  const groupSelectionBox = useMemo(
+    () => (selectedNodes.length >= 2 ? getSelectionBounds(nodes, selectedNodeSet) : null),
+    [nodes, selectedNodeSet, selectedNodes.length]
+  );
+
+  // Convert client pointer coordinates into unbounded diagram model coordinates
+  const getSvgCoords = useCallback((clientX: number, clientY: number) => {
+    const svg = svgRef.current;
+    if (!svg) return { x: 100, y: 100 };
+    const rect = svg.getBoundingClientRect();
+    const z = zoomRef.current;
+    const b = canvasBoundsRef.current;
+    return {
+      x: (clientX - rect.left) / z + b.minX,
+      y: (clientY - rect.top) / z + b.minY,
+    };
+  }, []);
+
+  // Apply drag movement for single or batch-selected nodes
+  const applyNodeDragAtClient = useCallback(
+    (clientX: number, clientY: number) => {
+      const g = gestureRef.current;
+      if (!g || g.kind !== 'drag-nodes') return;
+      const pt = getSvgCoords(clientX, clientY);
+      const rawDx = pt.x - g.startSvgX;
+      const rawDy = pt.y - g.startSvgY;
+      if (!g.moved && Math.hypot(rawDx, rawDy) > 3) {
+        g.moved = true;
+      }
+
+      const leadOrigin = g.originPositions.get(g.leadNodeId);
+      if (!leadOrigin) return;
+
+      const currentNodes = nodesRef.current;
+      const leadNode = currentNodes.find((n) => n.id === g.leadNodeId);
+      if (!leadNode) return;
+      const candidateLeadX = leadOrigin.x + rawDx;
+      const candidateLeadY = leadOrigin.y + rawDy;
+      const snapped = snapNodeToAlignmentGuides(
+        leadNode,
+        candidateLeadX,
+        candidateLeadY,
+        currentNodes,
+        8,
+        g.selectedSet
+      );
+      setAlignmentGuides({ x: snapped.guideX, y: snapped.guideY });
+      const finalDx = snapped.x - leadOrigin.x;
+      const finalDy = snapped.y - leadOrigin.y;
+      setNodes((prev) => translateSelectedNodes(prev, g.originPositions, finalDx, finalDy));
+    },
+    [getSvgCoords]
+  );
+
+  // Native non-passive touchmove guard on SVG so Android/iOS WebView NEVER hijacks drags into native scroll
+  useEffect(() => {
+    if (!open || selectedType !== 'flowchart') return;
+    const svg = svgRef.current;
+    if (!svg) return;
+    const preventNativeTouchScroll = (e: TouchEvent) => {
+      if (e.touches.length <= 1) {
+        e.preventDefault();
+      }
+    };
+    svg.addEventListener('touchmove', preventNativeTouchScroll, { passive: false });
+    return () => {
+      svg.removeEventListener('touchmove', preventNativeTouchScroll);
+    };
+  }, [open, selectedType]);
+
+  // Smooth edge auto-scroll loop while dragging nodes close to any canvas viewport border
+  useEffect(() => {
+    if (!isDraggingNodes) return;
+    let rafId = 0;
+    const EDGE_ZONE = 46;
+    const MAX_STEP = 14;
+
+    const tick = () => {
+      const g = gestureRef.current;
+      const scroller = canvasScrollRef.current;
+      if (g && g.kind === 'drag-nodes' && scroller) {
+        const rect = scroller.getBoundingClientRect();
+        let scrollDx = 0;
+        let scrollDy = 0;
+
+        if (g.lastClientX > rect.right - EDGE_ZONE) {
+          const ratio = Math.min(1, (g.lastClientX - (rect.right - EDGE_ZONE)) / EDGE_ZONE);
+          scrollDx = Math.ceil(ratio * MAX_STEP);
+        } else if (g.lastClientX < rect.left + EDGE_ZONE) {
+          const ratio = Math.min(1, (rect.left + EDGE_ZONE - g.lastClientX) / EDGE_ZONE);
+          scrollDx = -Math.ceil(ratio * MAX_STEP);
+        }
+
+        if (g.lastClientY > rect.bottom - EDGE_ZONE) {
+          const ratio = Math.min(1, (g.lastClientY - (rect.bottom - EDGE_ZONE)) / EDGE_ZONE);
+          scrollDy = Math.ceil(ratio * MAX_STEP);
+        } else if (g.lastClientY < rect.top + EDGE_ZONE) {
+          const ratio = Math.min(1, (rect.top + EDGE_ZONE - g.lastClientY) / EDGE_ZONE);
+          scrollDy = -Math.ceil(ratio * MAX_STEP);
+        }
+
+        if (scrollDx !== 0 || scrollDy !== 0) {
+          scroller.scrollLeft += scrollDx;
+          scroller.scrollTop += scrollDy;
+          applyNodeDragAtClient(g.lastClientX, g.lastClientY);
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isDraggingNodes, applyNodeDragAtClient]);
+
+  // Window-level pointermove / pointerup listeners so fast drags & mobile touches NEVER drop
+  useEffect(() => {
+    if (!open || selectedType !== 'flowchart') return;
+
+    const handleWindowPointerMove = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (!g || e.pointerId !== g.pointerId) return;
+
+      if (g.kind === 'drag-nodes') {
+        e.preventDefault();
+        g.lastClientX = e.clientX;
+        g.lastClientY = e.clientY;
+        applyNodeDragAtClient(e.clientX, e.clientY);
+        return;
+      }
+
+      if (g.kind === 'marquee') {
+        e.preventDefault();
+        const pt = getSvgCoords(e.clientX, e.clientY);
+        const nextRect: SelectionRect = {
+          x1: g.startSvgX,
+          y1: g.startSvgY,
+          x2: pt.x,
+          y2: pt.y,
+        };
+        setMarqueeRect(nextRect);
+        const insideIds = getNodesInSelectionBox(nodesRef.current, nextRect);
+        if (g.additive) {
+          setSelectedNodeIds(Array.from(new Set([...g.baseSelection, ...insideIds])));
+        } else {
+          setSelectedNodeIds(insideIds);
+        }
+        return;
+      }
+
+      if (g.kind === 'pan') {
+        const dx = e.clientX - g.startClientX;
+        const dy = e.clientY - g.startClientY;
+        if (!g.moved && Math.hypot(dx, dy) > 4) {
+          g.moved = true;
+        }
+        const scroller = canvasScrollRef.current;
+        if (scroller) {
+          scroller.scrollLeft = g.startScrollLeft - dx;
+          scroller.scrollTop = g.startScrollTop - dy;
+        }
+      }
+    };
+
+    const finishGesture = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (!g || e.pointerId !== g.pointerId) return;
+
+      try {
+        if (svgRef.current?.hasPointerCapture(g.pointerId)) {
+          svgRef.current.releasePointerCapture(g.pointerId);
+        }
+      } catch {
+        // Ignore if already released
+      }
+
+      if (g.kind === 'drag-nodes') {
+        if (!g.moved && g.toggleCandidateId) {
+          // User tapped a node in marquee/multi-select mode without dragging -> toggle selection
+          const targetId = g.toggleCandidateId;
+          setSelectedNodeIds((prev) =>
+            prev.includes(targetId) ? prev.filter((id) => id !== targetId) : [...prev, targetId]
+          );
+        } else if (!g.moved && g.singleClickCollapseId) {
+          // User single-clicked a node inside a multi-selection without dragging -> focus it for editing
+          setSelectedNodeIds([g.singleClickCollapseId]);
+        }
+        // Always suppress the synthetic <svg> click retargeted from pointer capture (even on 0px clicks)
+        suppressCanvasClickUntilRef.current = performance.now() + 260;
+      } else if (g.kind === 'marquee') {
+        suppressCanvasClickUntilRef.current = performance.now() + 260;
+        setMarqueeRect(null);
+      } else if (g.kind === 'pan') {
+        if (g.moved) {
+          suppressCanvasClickUntilRef.current = performance.now() + 260;
+        } else {
+          // Touch tap on empty canvas (e.preventDefault may suppress click on mobile)
+          setSelectedNodeIds([]);
+          setSelectedEdgeId(null);
+        }
+      }
+
+      gestureRef.current = null;
+      setIsDraggingNodes(false);
+      setAlignmentGuides({ x: null, y: null });
+    };
+
+    window.addEventListener('pointermove', handleWindowPointerMove, { passive: false });
+    window.addEventListener('pointerup', finishGesture);
+    window.addEventListener('pointercancel', finishGesture);
+    return () => {
+      window.removeEventListener('pointermove', handleWindowPointerMove);
+      window.removeEventListener('pointerup', finishGesture);
+      window.removeEventListener('pointercancel', finishGesture);
+    };
+  }, [open, selectedType, applyNodeDragAtClient, getSvgCoords]);
+
+  // Keyboard shortcuts inside flowchart editor (Ctrl/Cmd+A, Delete/Backspace, Escape)
+  useEffect(() => {
+    if (!open || selectedType !== 'flowchart') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (inInput) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setSelectedNodeIds(nodesRef.current.map((n) => n.id));
+        setSelectedEdgeId(null);
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedNodeIds.length > 0) {
+          e.preventDefault();
+          const removeSet = new Set(selectedNodeIds);
+          setNodes((prev) => prev.filter((n) => !removeSet.has(n.id)));
+          setEdges((prev) => prev.filter((ed) => !removeSet.has(ed.from) && !removeSet.has(ed.to)));
+          setSelectedNodeIds([]);
+        } else if (selectedEdgeId) {
+          e.preventDefault();
+          setEdges((prev) => prev.filter((ed) => ed.id !== selectedEdgeId));
+          setSelectedEdgeId(null);
+        }
+      } else if (e.key === 'Escape') {
+        setSelectedNodeIds([]);
+        setSelectedEdgeId(null);
+        setConnectSourceId(null);
+        setMarqueeRect(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, selectedType, selectedNodeIds, selectedEdgeId]);
+
+  if (!open) return null;
 
   const handleSelectDiagramType = (type: DiagramType) => {
     setSelectedType(type);
@@ -250,24 +657,14 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     }
   };
 
-  // Interactive SVG Canvas handlers
-  const getSvgCoords = (clientX: number, clientY: number) => {
-    const svg = svgRef.current;
-    if (!svg) return { x: 100, y: 100 };
-    const rect = svg.getBoundingClientRect();
-    return {
-      x: (clientX - rect.left) / zoom,
-      y: (clientY - rect.top) / zoom,
-    };
-  };
-
   const handleNodePointerDown = (e: React.PointerEvent, node: CanvasNode) => {
     e.stopPropagation();
+    suppressCanvasClickUntilRef.current = performance.now() + 400;
 
     if (tool === 'connect') {
       if (!connectSourceId) {
         setConnectSourceId(node.id);
-        setSelectedNodeId(node.id);
+        setSelectedNodeIds([node.id]);
         setSelectedEdgeId(null);
       } else if (connectSourceId !== node.id) {
         const newEdge: CanvasEdge = {
@@ -280,7 +677,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
         };
         setEdges((prev) => [...prev, newEdge]);
         setSelectedEdgeId(newEdge.id);
-        setSelectedNodeId(null);
+        setSelectedNodeIds([]);
         setConnectSourceId(null);
       } else {
         setConnectSourceId(null);
@@ -288,7 +685,6 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       return;
     }
 
-    // Prevent mobile touch scroll hijack and lock pointer to SVG canvas for smooth drag
     e.preventDefault();
     try {
       svgRef.current?.setPointerCapture(e.pointerId);
@@ -296,48 +692,109 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       // Ignore synthetic events without active pointer
     }
 
-    setSelectedNodeId(node.id);
-    setSelectedEdgeId(null);
-    const pt = getSvgCoords(e.clientX, e.clientY);
-    setDragState({
-      nodeId: node.id,
-      pointerId: e.pointerId,
-      offsetX: pt.x - node.x,
-      offsetY: pt.y - node.y,
-    });
-  };
+    const additiveKey = e.shiftKey || e.ctrlKey || e.metaKey;
+    const isAlreadySelected = selectedNodeSet.has(node.id);
+    let activeSelectionIds: string[];
+    let toggleCandidateId: string | undefined;
+    let singleClickCollapseId: string | undefined;
 
-  const handleCanvasPointerMove = (e: React.PointerEvent) => {
-    if (!dragState || e.pointerId !== dragState.pointerId) return;
-    e.preventDefault();
-    const pt = getSvgCoords(e.clientX, e.clientY);
-    const candidateX = Math.max(20, pt.x - dragState.offsetX);
-    const candidateY = Math.max(20, pt.y - dragState.offsetY);
-
-    setNodes((prev) => {
-      const dragged = prev.find((n) => n.id === dragState.nodeId);
-      if (!dragged) return prev;
-      const snapped = snapNodeToAlignmentGuides(dragged, candidateX, candidateY, prev, 10);
-      setAlignmentGuides({ x: snapped.guideX, y: snapped.guideY });
-      return prev.map((n) =>
-        n.id === dragState.nodeId ? { ...n, x: snapped.x, y: snapped.y } : n
-      );
-    });
-  };
-
-  const handleCanvasPointerUp = (e?: React.PointerEvent) => {
-    if (e && dragState && e.pointerId !== dragState.pointerId) return;
-    if (dragState) {
-      try {
-        if (svgRef.current?.hasPointerCapture(dragState.pointerId)) {
-          svgRef.current.releasePointerCapture(dragState.pointerId);
-        }
-      } catch {
-        // Ignore if already released
+    if (additiveKey || tool === 'marquee') {
+      if (isAlreadySelected) {
+        // Keep current group ready to drag immediately; if user releases without moving, toggle off
+        activeSelectionIds = selectedNodeIds;
+        toggleCandidateId = node.id;
+      } else {
+        activeSelectionIds = [...selectedNodeIds, node.id];
+        setSelectedNodeIds(activeSelectionIds);
       }
+    } else if (isAlreadySelected && selectedNodeIds.length > 1) {
+      // Dragging any node inside an active multi-selection drags the entire group together;
+      // releasing without moving focuses this single node for immediate property editing.
+      activeSelectionIds = selectedNodeIds;
+      singleClickCollapseId = node.id;
+    } else {
+      activeSelectionIds = [node.id];
+      setSelectedNodeIds(activeSelectionIds);
     }
-    setDragState(null);
-    setAlignmentGuides({ x: null, y: null });
+
+    setSelectedEdgeId(null);
+
+    const activeSet = new Set(activeSelectionIds);
+    const originPositions = new Map<string, { x: number; y: number }>();
+    nodesRef.current.forEach((n) => {
+      if (activeSet.has(n.id)) {
+        originPositions.set(n.id, { x: n.x, y: n.y });
+      }
+    });
+
+    const pt = getSvgCoords(e.clientX, e.clientY);
+    gestureRef.current = {
+      kind: 'drag-nodes',
+      pointerId: e.pointerId,
+      leadNodeId: node.id,
+      startSvgX: pt.x,
+      startSvgY: pt.y,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      originPositions,
+      selectedSet: activeSet,
+      moved: false,
+      toggleCandidateId,
+      singleClickCollapseId,
+    };
+    setIsDraggingNodes(true);
+  };
+
+  const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    suppressCanvasClickUntilRef.current = 0;
+    if (tool === 'connect') return;
+    const scroller = canvasScrollRef.current;
+
+    // Decide between marquee box selection vs smooth canvas panning:
+    // - In `marquee` mode: BOTH mouse and touch drag a multi-select box!
+    // - In `select` mode: mouse left-drag draws a multi-select box; touch drag smoothly pans the canvas!
+    const shouldMarquee =
+      tool === 'marquee' || (e.pointerType === 'mouse' && e.button === 0 && !e.altKey);
+
+    try {
+      svgRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events
+    }
+
+    if (shouldMarquee) {
+      e.preventDefault();
+      const pt = getSvgCoords(e.clientX, e.clientY);
+      const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+      setSelectedEdgeId(null);
+      if (!additive) {
+        setSelectedNodeIds([]);
+      }
+      setMarqueeRect({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+      gestureRef.current = {
+        kind: 'marquee',
+        pointerId: e.pointerId,
+        startSvgX: pt.x,
+        startSvgY: pt.y,
+        additive,
+        baseSelection: additive ? selectedNodeIds : [],
+      };
+      return;
+    }
+
+    // Touch pan or middle/alt-drag pan on empty canvas
+    if (scroller) {
+      e.preventDefault();
+      gestureRef.current = {
+        kind: 'pan',
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startScrollLeft: scroller.scrollLeft,
+        startScrollTop: scroller.scrollTop,
+        moved: false,
+      };
+    }
   };
 
   const handleAddNode = (x?: number, y?: number) => {
@@ -352,15 +809,17 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       color: NODE_COLORS[idx % NODE_COLORS.length].hex,
     };
     setNodes((prev) => [...prev, newNode]);
-    setSelectedNodeId(id);
+    setSelectedNodeIds([id]);
     setSelectedEdgeId(null);
     setTool('select');
   };
 
-  const handleDeleteNode = (nodeId: string) => {
-    setNodes((prev) => prev.filter((n) => n.id !== nodeId));
-    setEdges((prev) => prev.filter((e) => e.from !== nodeId && e.to !== nodeId));
-    if (selectedNodeId === nodeId) setSelectedNodeId(null);
+  const handleDeleteNodes = (idsToDelete: string[]) => {
+    if (idsToDelete.length === 0) return;
+    const removeSet = new Set(idsToDelete);
+    setNodes((prev) => prev.filter((n) => !removeSet.has(n.id)));
+    setEdges((prev) => prev.filter((e) => !removeSet.has(e.from) && !removeSet.has(e.to)));
+    setSelectedNodeIds((prev) => prev.filter((id) => !removeSet.has(id)));
   };
 
   const handleAutoLayout = (nextDir: 'LR' | 'TD') => {
@@ -376,10 +835,11 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
   const handleExportSvg = () => {
     let svgContent = previewSvg;
-    if (selectedType === 'flowchart' && svgRef.current) {
-      const clone = svgRef.current.cloneNode(true) as SVGSVGElement;
-      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-      svgContent = clone.outerHTML;
+    if (selectedType === 'flowchart') {
+      svgContent = renderCanvasToSvg(
+        { direction, edgeRouting, nodes, edges },
+        { isDark: colorMode === 'dark', idPrefix: 'mojian-export' }
+      );
     }
     if (!svgContent) return;
     const blob = new Blob([svgContent], { type: 'image/svg+xml;charset=utf-8' });
@@ -522,6 +982,24 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setTool((curr) => (curr === 'marquee' ? 'select' : 'marquee'));
+                  setConnectSourceId(null);
+                }}
+                aria-pressed={tool === 'marquee'}
+                title="框选或依次点选多个节点，一起拖动位置"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md cursor-pointer whitespace-nowrap"
+                style={{
+                  backgroundColor: tool === 'marquee' ? 'var(--md-accent)' : 'var(--md-bg)',
+                  color: tool === 'marquee' ? '#FFFFFF' : 'var(--md-text)',
+                  border: '1px solid var(--md-border)',
+                }}
+              >
+                <BoxSelect className="w-3.5 h-3.5" />
+                框选多选
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setTool('connect');
                   setConnectSourceId(null);
                 }}
@@ -639,9 +1117,10 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
           {selectedType === 'flowchart' ? (
             <>
-              {/* Direct Manipulation Interactive SVG Canvas */}
+              {/* Direct Manipulation Interactive SVG Canvas (4-way auto-expanding, smooth mobile drag & marquee multi-select) */}
               <div
-                className="flex-1 relative overflow-auto select-none"
+                ref={canvasScrollRef}
+                className="flex-1 relative overflow-auto select-none overscroll-contain"
                 style={{
                   backgroundColor: 'var(--md-bg)',
                   backgroundImage:
@@ -651,7 +1130,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
               >
                 {tool === 'connect' && (
                   <div
-                    className="absolute top-3 left-3 z-10 px-3 py-1.5 rounded-lg text-xs font-medium shadow-sm"
+                    className="sticky top-3 left-3 z-10 inline-block px-3 py-1.5 rounded-lg text-xs font-medium shadow-sm pointer-events-none"
                     style={{
                       backgroundColor: 'var(--md-accent)',
                       color: '#FFFFFF',
@@ -663,29 +1142,45 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                   </div>
                 )}
 
+                {tool === 'marquee' && (
+                  <div
+                    className="sticky top-3 left-3 z-10 inline-block px-3 py-1.5 rounded-lg text-xs font-medium shadow-sm pointer-events-none"
+                    style={{
+                      backgroundColor: 'var(--md-accent)',
+                      color: '#FFFFFF',
+                    }}
+                  >
+                    {selectedNodeIds.length > 0
+                      ? `已选 ${selectedNodeIds.length} 个节点：按住任意已选节点即可一起拖动`
+                      : '框选多选：在画布拖出选框，或依次点击多个节点'}
+                  </div>
+                )}
+
                 <svg
                   ref={svgRef}
                   data-testid="graphical-diagram-canvas"
-                  width={Math.max(960, ...nodes.map((n) => n.x + 260)) * zoom}
-                  height={Math.max(520, ...nodes.map((n) => n.y + 160)) * zoom}
-                  onPointerMove={handleCanvasPointerMove}
-                  onPointerUp={handleCanvasPointerUp}
-                  onPointerCancel={handleCanvasPointerUp}
-                  onPointerLeave={(e) => {
-                    if (e.pointerType === 'mouse' && !svgRef.current?.hasPointerCapture(e.pointerId)) {
-                      handleCanvasPointerUp(e);
+                  data-canvas-min-x={canvasBounds.minX}
+                  data-canvas-min-y={canvasBounds.minY}
+                  data-selected-count={selectedNodeIds.length}
+                  width={canvasBounds.width * zoom}
+                  height={canvasBounds.height * zoom}
+                  onPointerDown={handleSvgPointerDown}
+                  onClick={(e) => {
+                    if (performance.now() < suppressCanvasClickUntilRef.current) {
+                      return;
                     }
-                  }}
-                  onClick={() => {
-                    setSelectedNodeId(null);
+                    if (e.target !== svgRef.current) {
+                      return;
+                    }
+                    setSelectedNodeIds([]);
                     setSelectedEdgeId(null);
                   }}
                   onDoubleClick={(e) => {
                     const pt = getSvgCoords(e.clientX, e.clientY);
                     handleAddNode(Math.round(pt.x - 70), Math.round(pt.y - 27));
                   }}
-                  className="block cursor-default"
-                  style={{ touchAction: dragState ? 'none' : 'pan-x pan-y' }}
+                  className={`block ${tool === 'marquee' ? 'cursor-crosshair' : 'cursor-default'}`}
+                  style={{ touchAction: 'none' }}
                 >
                   <defs>
                     <marker
@@ -701,14 +1196,14 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     </marker>
                   </defs>
 
-                  <g transform={`scale(${zoom})`}>
+                  <g transform={`scale(${zoom}) translate(${-canvasBounds.minX}, ${-canvasBounds.minY})`}>
                     {/* Magnetic center-line alignment guides while dragging */}
                     {alignmentGuides.x !== null && (
                       <line
                         x1={alignmentGuides.x}
-                        y1={0}
+                        y1={canvasBounds.minY}
                         x2={alignmentGuides.x}
-                        y2={Math.max(520, ...nodes.map((n) => n.y + 160))}
+                        y2={canvasBounds.minY + canvasBounds.height}
                         stroke="var(--md-accent)"
                         strokeWidth={1}
                         strokeDasharray="4 4"
@@ -718,14 +1213,32 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     )}
                     {alignmentGuides.y !== null && (
                       <line
-                        x1={0}
+                        x1={canvasBounds.minX}
                         y1={alignmentGuides.y}
-                        x2={Math.max(960, ...nodes.map((n) => n.x + 260))}
+                        x2={canvasBounds.minX + canvasBounds.width}
                         y2={alignmentGuides.y}
                         stroke="var(--md-accent)"
                         strokeWidth={1}
                         strokeDasharray="4 4"
                         opacity={0.7}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                    )}
+
+                    {/* Multi-selection group bounding highlight */}
+                    {groupSelectionBox && (
+                      <rect
+                        data-testid="batch-selection-box"
+                        x={groupSelectionBox.x - 10}
+                        y={groupSelectionBox.y - 10}
+                        width={groupSelectionBox.width + 20}
+                        height={groupSelectionBox.height + 20}
+                        rx={12}
+                        fill="var(--md-accent)"
+                        fillOpacity={0.05}
+                        stroke="var(--md-accent)"
+                        strokeWidth={1.5}
+                        strokeDasharray="6 4"
                         style={{ pointerEvents: 'none' }}
                       />
                     )}
@@ -752,10 +1265,11 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                           key={edge.id}
                           data-edge-id={edge.id}
                           data-edge-routing={activeRouting}
+                          onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
                             setSelectedEdgeId(edge.id);
-                            setSelectedNodeId(null);
+                            setSelectedNodeIds([]);
                           }}
                           className="cursor-pointer"
                           style={{
@@ -786,18 +1300,45 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     {nodes.map((node) => {
                       const w = getNodeWidth(node.label, node.shape);
                       const h = NODE_HEIGHT;
-                      const isSel = selectedNodeId === node.id || connectSourceId === node.id;
+                      const isSel = selectedNodeSet.has(node.id) || connectSourceId === node.id;
 
                       return (
                         <g
                           key={node.id}
                           data-node-id={node.id}
+                          data-node-x={node.x}
+                          data-node-y={node.y}
+                          data-selected={isSel ? 'true' : 'false'}
                           transform={`translate(${node.x}, ${node.y})`}
                           onPointerDown={(e) => handleNodePointerDown(e, node)}
                           onClick={(e) => e.stopPropagation()}
                           style={{ touchAction: 'none' }}
                           className={tool === 'connect' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}
                         >
+                          {/* Generous invisible touch hit area so fingers grab nodes effortlessly on mobile */}
+                          <rect
+                            x={-8}
+                            y={-8}
+                            width={w + 16}
+                            height={h + 16}
+                            rx={14}
+                            fill="transparent"
+                          />
+                          {isSel && (
+                            <rect
+                              x={-4}
+                              y={-4}
+                              width={w + 8}
+                              height={h + 8}
+                              rx={node.shape === 'pill' ? (h + 8) / 2 : 12}
+                              fill="var(--md-accent)"
+                              fillOpacity={0.08}
+                              stroke="var(--md-accent)"
+                              strokeWidth={1.25}
+                              strokeDasharray={selectedNodeIds.length > 1 ? '4 3' : undefined}
+                              style={{ pointerEvents: 'none' }}
+                            />
+                          )}
                           {node.shape === 'diamond' ? (
                             <polygon
                               points={`${w / 2},0 ${w},${h / 2} ${w / 2},${h} 0,${h / 2}`}
@@ -882,10 +1423,11 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                         <g
                           key={`lbl-${edge.id}`}
                           transform={`translate(${geom.labelX}, ${geom.labelY})`}
+                          onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
                             setSelectedEdgeId(edge.id);
-                            setSelectedNodeId(null);
+                            setSelectedNodeIds([]);
                           }}
                           className="cursor-pointer"
                         >
@@ -909,6 +1451,24 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                         </g>
                       );
                     })}
+
+                    {/* Live Marquee Selection Box */}
+                    {marqueeRect && (
+                      <rect
+                        data-testid="marquee-box"
+                        x={Math.min(marqueeRect.x1, marqueeRect.x2)}
+                        y={Math.min(marqueeRect.y1, marqueeRect.y2)}
+                        width={Math.abs(marqueeRect.x2 - marqueeRect.x1)}
+                        height={Math.abs(marqueeRect.y2 - marqueeRect.y1)}
+                        rx={4}
+                        fill="var(--md-accent)"
+                        fillOpacity={0.14}
+                        stroke="var(--md-accent)"
+                        strokeWidth={1.5}
+                        strokeDasharray="5 3"
+                        style={{ pointerEvents: 'none' }}
+                      />
+                    )}
                   </g>
                 </svg>
               </div>
@@ -922,13 +1482,147 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                   borderTop: '1px solid var(--md-border)',
                 }}
               >
-                {selectedNode ? (
+                {selectedNodes.length >= 2 ? (
+                  <div className="space-y-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold">
+                        已选中 {selectedNodes.length} 个节点
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteNodes(selectedNodeIds)}
+                        aria-label="批量删除选中节点"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs text-red-500 rounded-lg cursor-pointer hover:opacity-80"
+                        style={{
+                          backgroundColor: 'var(--md-bg)',
+                          border: '1px solid var(--md-border)',
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        批量删除
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] leading-relaxed" style={{ color: 'var(--md-muted)' }}>
+                      直接按住任意已选中节点即可整体拖动位置，画布边缘会自动拓展。
+                    </p>
+
+                    <div className="space-y-1.5">
+                      <span className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                        批量对齐
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNodes((prev) => alignSelectedNodes(prev, selectedNodeSet, 'centerX'))
+                          }
+                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs rounded-lg cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--md-bg)',
+                            border: '1px solid var(--md-border)',
+                          }}
+                        >
+                          <AlignHorizontalJustifyCenter className="w-3.5 h-3.5" />
+                          垂直居中
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNodes((prev) => alignSelectedNodes(prev, selectedNodeSet, 'centerY'))
+                          }
+                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs rounded-lg cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--md-bg)',
+                            border: '1px solid var(--md-border)',
+                          }}
+                        >
+                          <AlignVerticalJustifyCenter className="w-3.5 h-3.5" />
+                          水平对齐
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                        批量修改图形
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'rect', label: '矩形步骤' },
+                            { id: 'pill', label: '胶囊起止' },
+                            { id: 'diamond', label: '菱形判断' },
+                            { id: 'database', label: '数据库' },
+                          ] as Array<{ id: NodeShape; label: string }>
+                        ).map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() =>
+                              setNodes((prev) =>
+                                prev.map((n) =>
+                                  selectedNodeSet.has(n.id) ? { ...n, shape: s.id } : n
+                                )
+                              )
+                            }
+                            className="px-2.5 py-1.5 text-xs rounded-lg cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--md-bg)',
+                              color: 'var(--md-text)',
+                              border: '1px solid var(--md-border)',
+                            }}
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                        批量修改边框色
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {NODE_COLORS.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            aria-label={`批量节点颜色 ${c.label}`}
+                            onClick={() =>
+                              setNodes((prev) =>
+                                prev.map((n) =>
+                                  selectedNodeSet.has(n.id) ? { ...n, color: c.hex } : n
+                                )
+                              )
+                            }
+                            className="w-6 h-6 rounded-full cursor-pointer"
+                            style={{ backgroundColor: c.hex }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedNodeIds([])}
+                      className="w-full py-1.5 text-xs rounded-lg cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--md-bg)',
+                        border: '1px solid var(--md-border)',
+                        color: 'var(--md-muted)',
+                      }}
+                    >
+                      取消多选
+                    </button>
+                  </div>
+                ) : selectedNode ? (
                   <div className="space-y-3.5">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold">节点属性 ({selectedNode.id})</span>
                       <button
                         type="button"
-                        onClick={() => handleDeleteNode(selectedNode.id)}
+                        onClick={() => handleDeleteNodes([selectedNode.id])}
                         aria-label="删除选中节点"
                         className="p-1 text-red-500 rounded cursor-pointer hover:opacity-80"
                       >

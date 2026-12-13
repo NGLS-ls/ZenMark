@@ -8,6 +8,11 @@ import {
 } from '@tiptap/react';
 import katex from 'katex';
 import { Check, Copy, GitBranch, Sigma, Trash2, Edit3 } from 'lucide-react';
+import {
+  hasPersistedCanvasLayout,
+  parseMermaidToCanvas,
+  renderCanvasToSvg,
+} from '../../utils/diagramCanvasModel';
 
 let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
 function loadMermaid() {
@@ -124,7 +129,13 @@ interface MermaidEditEventDetail {
   onSave: (nextCode: string) => void;
 }
 
-const MermaidNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, deleteNode }) => {
+const MermaidNodeView: React.FC<NodeViewProps> = ({
+  editor,
+  getPos,
+  node,
+  updateAttributes,
+  deleteNode,
+}) => {
   const code = String(node.attrs.code || '');
   const [svg, setSvg] = useState<string>('');
   const [error, setError] = useState<string>('');
@@ -143,6 +154,19 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, dele
 
   useEffect(() => {
     let cancelled = false;
+
+    // If the diagram was saved from the Graphical Diagram Editor with persisted canvas
+    // coordinates/routing (`%% mojian-canvas:`), render the exact WYSIWYG canvas SVG so
+    // node positions, newly added nodes, colors, and polyline connectors match 1:1.
+    if (hasPersistedCanvasLayout(code)) {
+      const parsed = parseMermaidToCanvas(code);
+      if (parsed && parsed.nodes.length > 0) {
+        const idPrefix = `mojian-live-canvas-${++inlineMermaidSeq}`;
+        setSvg(renderCanvasToSvg(parsed, { isDark, idPrefix }));
+        setError('');
+        return;
+      }
+    }
 
     const render = async () => {
       try {
@@ -177,6 +201,20 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, dele
     const detail: MermaidEditEventDetail = {
       code,
       onSave: (nextCode: string) => {
+        if (editor && !editor.isDestroyed && typeof getPos === 'function') {
+          const pos = getPos();
+          if (typeof pos === 'number' && pos >= 0) {
+            const currentNode = editor.state.doc.nodeAt(pos);
+            if (currentNode && currentNode.type.name === 'mermaidBlock') {
+              const tr = editor.state.tr.setNodeMarkup(pos, undefined, {
+                ...currentNode.attrs,
+                code: nextCode,
+              });
+              editor.view.dispatch(tr);
+              return;
+            }
+          }
+        }
         updateAttributes({ code: nextCode });
       },
     };
