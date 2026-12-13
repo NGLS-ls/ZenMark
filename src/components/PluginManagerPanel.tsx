@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Code2,
@@ -48,12 +48,21 @@ export const PluginManagerPanel: React.FC<PluginManagerPanelProps> = ({
   const [jsonInput, setJsonInput] = useState('');
   const [remoteUrl, setRemoteUrl] = useState('');
   const [loadingUrl, setLoadingUrl] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
+      if (!mountedRef.current) return;
       const text = typeof reader.result === 'string' ? reader.result : '';
       const res = onInstallCustomPlugin(text);
       setFeedback(
@@ -61,6 +70,10 @@ export const PluginManagerPanel: React.FC<PluginManagerPanelProps> = ({
           ? { type: 'ok', text: `已从文件「${file.name}」安装插件并启用。` }
           : { type: 'err', text: res.error || '插件文件格式无效' }
       );
+    };
+    reader.onerror = () => {
+      if (!mountedRef.current) return;
+      setFeedback({ type: 'err', text: `读取文件「${file.name}」失败，请确认文件权限与编码。` });
     };
     reader.readAsText(file, 'utf-8');
     e.target.value = '';
@@ -135,6 +148,7 @@ export const PluginManagerPanel: React.FC<PluginManagerPanelProps> = ({
     setFeedback(null);
     try {
       const text = await fetchPluginManifestFromUrl(remoteUrl);
+      if (!mountedRef.current) return;
       const res = onInstallCustomPlugin(text);
       if (res.ok) {
         setRemoteUrl('');
@@ -144,12 +158,15 @@ export const PluginManagerPanel: React.FC<PluginManagerPanelProps> = ({
         setFeedback({ type: 'err', text: res.error || '远程清单校验失败' });
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : '无法加载远程插件清单',
       });
     } finally {
-      setLoadingUrl(false);
+      if (mountedRef.current) {
+        setLoadingUrl(false);
+      }
     }
   };
 

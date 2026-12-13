@@ -49,17 +49,6 @@ body,
   background: var(--md-muted);
 }
 
-/* Editor textarea typography */
-.md-source-editor {
-  font-family: var(--md-editor-font);
-  font-size: var(--md-font-size);
-  line-height: var(--md-line-height);
-  color: var(--md-text);
-  background-color: var(--md-bg);
-  caret-color: var(--md-accent);
-  tab-size: 2;
-}
-
 /* Preview prose styling — clean editorial minimalism */
 .md-preview-prose {
   max-width: var(--md-preview-width);
@@ -134,11 +123,6 @@ body,
 
 .md-preview-prose li {
   margin: 0.3em 0;
-}
-
-.md-preview-prose li.md-task-item {
-  list-style-type: none;
-  margin-left: -1.35em;
 }
 
 /* TipTap Live WYSIWYG Editor Styles */
@@ -248,22 +232,6 @@ body,
   text-decoration-thickness: 2px;
 }
 
-.md-preview-prose .md-task-label {
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 0.55em;
-  cursor: pointer;
-}
-
-.md-preview-prose .md-task-checkbox {
-  margin-top: 0.35em;
-  width: 15px;
-  height: 15px;
-  accent-color: var(--md-accent);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
 /* Clean blockquote using subtle surface contrast & hairline border (no thick left stripe) */
 .md-preview-prose blockquote {
   margin: 1.25em 0;
@@ -295,40 +263,6 @@ body,
   border-radius: 6px;
   background-color: var(--md-code-bg);
   border: 1px solid var(--md-border);
-}
-
-.md-preview-prose .md-code-wrap {
-  margin: 1.25em 0;
-  border-radius: 10px;
-  border: 1px solid var(--md-border);
-  background-color: var(--md-code-bg);
-  overflow: hidden;
-}
-
-.md-preview-prose .md-code-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--md-border);
-  font-size: 12px;
-  color: var(--md-muted);
-  font-family: 'JetBrains Mono', monospace;
-}
-
-.md-preview-prose .md-code-copy {
-  background: transparent;
-  border: 1px solid var(--md-border);
-  color: var(--md-text);
-  border-radius: 6px;
-  padding: 2px 8px;
-  font-size: 11px;
-  cursor: pointer;
-  transition: opacity 150ms ease;
-}
-
-.md-preview-prose .md-code-copy:hover {
-  opacity: 0.78;
 }
 
 .md-preview-prose pre.hljs {
@@ -403,19 +337,6 @@ body,
   display: inline-block;
   max-width: 100%;
   height: auto;
-}
-
-.md-preview-prose .md-mermaid-loading {
-  font-size: 13px;
-  color: var(--md-muted);
-}
-
-.md-preview-prose .md-mermaid-error {
-  width: 100%;
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 12px;
-  color: #dc2626;
-  white-space: pre-wrap;
 }
 
 .md-preview-prose .footnotes {

@@ -45,7 +45,7 @@ interface FormatToolbarProps {
   pluginContext: PluginCommandContext;
 }
 
-export const FormatToolbar: React.FC<FormatToolbarProps> = ({
+export const FormatToolbar: React.FC<FormatToolbarProps> = React.memo(({
   activeFormat,
   onCommand,
   onOpenDiagramBuilder,
@@ -478,4 +478,4 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
       </div>
     </>
   );
-};
+});

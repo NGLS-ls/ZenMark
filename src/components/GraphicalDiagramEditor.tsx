@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import {
   AlignHorizontalJustifyCenter,
   AlignVerticalJustifyCenter,
@@ -44,6 +44,7 @@ import {
   type SelectionRect,
 } from '../utils/diagramCanvasModel';
 import { sanitizeSvgHtml } from '../utils/sanitizeHtml';
+import { triggerFileDownload } from '../utils/formatUtils';
 import { loadMermaid } from './editor/CustomNodes';
 
 interface GraphicalDiagramEditorProps {
@@ -339,8 +340,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     }
   }, [open, initialCode]);
 
-  // Compute live Mermaid code from the active graphical model
-  const generatedMermaidCode = useMemo(() => {
+  const computeCurrentMermaidCode = useCallback(() => {
     if (selectedType === 'flowchart') {
       return serializeCanvasToMermaid({ direction, edgeRouting, nodes, edges });
     }
@@ -366,6 +366,44 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     }
     return rawCode;
   }, [selectedType, direction, edgeRouting, nodes, edges, seqActors, seqMessages, pieTitle, pieSlices, rawCode]);
+
+  // Compute live Mermaid code lazily: skip heavy flowchart serialization during active node dragging when code drawer is closed
+  const generatedMermaidCode = useMemo(() => {
+    if (selectedType === 'flowchart' && isDraggingNodes && !showCodeDrawer) {
+      return '';
+    }
+    return computeCurrentMermaidCode();
+  }, [selectedType, isDraggingNodes, showCodeDrawer, computeCurrentMermaidCode]);
+
+  const nodeByIdMap = useMemo(() => {
+    const map = new Map<string, CanvasNode>();
+    for (const n of nodes) map.set(n.id, n);
+    return map;
+  }, [nodes]);
+
+  const renderedEdges = useMemo(() => {
+    const list: Array<{
+      edge: CanvasEdge;
+      activeRouting: EdgeRouting;
+      geom: ReturnType<typeof computeEdgePath>;
+    }> = [];
+    for (const edge of edges) {
+      const fromNode = nodeByIdMap.get(edge.from);
+      const toNode = nodeByIdMap.get(edge.to);
+      if (!fromNode || !toNode) continue;
+      const fw = getNodeWidth(fromNode.label, fromNode.shape);
+      const tw = getNodeWidth(toNode.label, toNode.shape);
+      const activeRouting = edge.routing || edgeRouting;
+      const geom = computeEdgePath(
+        { x: fromNode.x, y: fromNode.y, width: fw, height: NODE_HEIGHT },
+        { x: toNode.x, y: toNode.y, width: tw, height: NODE_HEIGHT },
+        activeRouting,
+        direction
+      );
+      list.push({ edge, activeRouting, geom });
+    }
+    return list;
+  }, [edges, nodeByIdMap, edgeRouting, direction]);
 
   // Render Mermaid SVG for non-canvas modes (Sequence / Pie / Mindmap / Gantt / Class / ER / State)
   useEffect(() => {
@@ -861,27 +899,20 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       );
     }
     if (!svgContent) return;
-    const blob = new Blob([svgContent], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `mojian-${selectedType}.svg`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerFileDownload(`mojian-${selectedType}.svg`, svgContent, 'image/svg+xml;charset=utf-8');
   };
 
   return (
-    <AnimatePresence>
-      <motion.div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="graphical-diagram-title"
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        transition={{ duration: 0.18 }}
-        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-5 bg-black/55 backdrop-blur-xs"
-      >
+    <motion.div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="graphical-diagram-title"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.18 }}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-5 bg-black/55 backdrop-blur-xs"
+    >
         <motion.div
           initial={{ y: 28, opacity: 0, scale: 0.98 }}
           animate={{ y: 0, opacity: 1, scale: 1 }}
@@ -1264,20 +1295,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     )}
 
                     {/* Render Edges (Orthogonal Polyline / Straight / Curved) */}
-                    {edges.map((edge) => {
-                      const fromNode = nodes.find((n) => n.id === edge.from);
-                      const toNode = nodes.find((n) => n.id === edge.to);
-                      if (!fromNode || !toNode) return null;
-
-                      const fw = getNodeWidth(fromNode.label, fromNode.shape);
-                      const tw = getNodeWidth(toNode.label, toNode.shape);
-                      const activeRouting = edge.routing || edgeRouting;
-                      const geom = computeEdgePath(
-                        { x: fromNode.x, y: fromNode.y, width: fw, height: NODE_HEIGHT },
-                        { x: toNode.x, y: toNode.y, width: tw, height: NODE_HEIGHT },
-                        activeRouting,
-                        direction
-                      );
+                    {renderedEdges.map(({ edge, activeRouting, geom }) => {
                       const isSel = selectedEdgeId === edge.id;
 
                       return (
@@ -1418,20 +1436,8 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     })}
 
                     {/* Render Edge Labels on Top Layer so they are never occluded by nodes */}
-                    {edges.map((edge) => {
+                    {renderedEdges.map(({ edge, geom }) => {
                       if (!edge.label) return null;
-                      const fromNode = nodes.find((n) => n.id === edge.from);
-                      const toNode = nodes.find((n) => n.id === edge.to);
-                      if (!fromNode || !toNode) return null;
-                      const fw = getNodeWidth(fromNode.label, fromNode.shape);
-                      const tw = getNodeWidth(toNode.label, toNode.shape);
-                      const activeRouting = edge.routing || edgeRouting;
-                      const geom = computeEdgePath(
-                        { x: fromNode.x, y: fromNode.y, width: fw, height: NODE_HEIGHT },
-                        { x: toNode.x, y: toNode.y, width: tw, height: NODE_HEIGHT },
-                        activeRouting,
-                        direction
-                      );
                       const labelW =
                         Math.round(
                           Array.from(edge.label).reduce(
@@ -2221,7 +2227,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
           <button
             type="button"
             onClick={() => {
-              onSave(generatedMermaidCode);
+              onSave(computeCurrentMermaidCode());
               onClose();
             }}
             disabled={selectedType !== 'flowchart' && Boolean(previewError)}
@@ -2233,6 +2239,5 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
         </div>
         </motion.div>
       </motion.div>
-    </AnimatePresence>
   );
 };

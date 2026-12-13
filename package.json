@@ -10,7 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-    "lint": "tsc --noEmit",
+    "lint": "tsc --noEmit && eslint firestore.rules electron",
     "test": "tsx --test src/utils/*.test.ts firestore.rules.test.ts"
   },
   "dependencies": {

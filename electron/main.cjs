@@ -267,7 +267,25 @@ function registerIpcHandlers() {
       filters: [{ name: 'Markdown 文件', extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt'] }],
     });
     if (result.canceled || !result.filePaths[0]) return null;
-    return readLocalMarkdownFile(result.filePaths[0]);
+    const selectedPath = result.filePaths[0];
+    if (!isUncPath(selectedPath)) {
+      try {
+        const stat = fs.statSync(path.resolve(selectedPath));
+        if (stat.isFile() && stat.size > 20 * 1024 * 1024) {
+          await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+            type: 'warning',
+            title: '文件体积超出限制',
+            message: '所选 Markdown 文件超过 20 MB，无法直接打开。',
+            detail: '建议将超大文件拆分后导入，以免造成编辑器卡顿或内存溢出。',
+            buttons: ['知道了'],
+          });
+          return null;
+        }
+      } catch {
+        // Fall through to readLocalMarkdownFile error handling
+      }
+    }
+    return readLocalMarkdownFile(selectedPath);
   });
 
   ipcMain.handle('dialog:saveMarkdown', async (event, payload) => {

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import type { User } from 'firebase/auth';
 import {
   ArrowUpCircle,
@@ -126,6 +126,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [recordingAction, prefs.shortcuts, onUpdatePrefs]);
 
+  // Close settings modal on Escape when not recording a keyboard shortcut
+  useEffect(() => {
+    if (!open || recordingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, recordingAction, onClose]);
+
   if (!open) return null;
 
   const combinedThemes = [...THEME_PRESETS, ...pluginThemes];
@@ -144,17 +157,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   ];
 
   return (
-    <AnimatePresence>
-      <motion.div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-modal-title"
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        transition={{ duration: 0.16 }}
-        className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/50 backdrop-blur-xs"
-      >
+    <motion.div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.16 }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/50 backdrop-blur-xs"
+    >
         <motion.div
           initial={{ opacity: 0, scale: 0.97, y: 12 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -662,6 +677,5 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
         </motion.div>
       </motion.div>
-    </AnimatePresence>
   );
 };

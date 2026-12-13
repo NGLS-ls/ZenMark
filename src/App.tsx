@@ -39,7 +39,6 @@ import type {
   WorkspacePreferences,
 } from './types/editor';
 import {
-  DEFAULT_CUSTOM_THEME,
   applyThemeToDocument,
   getPairedThemeForMode,
   resolveActiveTheme,
@@ -51,9 +50,17 @@ import {
 } from './utils/shortcuts';
 import { computeDocStats, extractHeadings } from './utils/docOutline';
 import { triggerFileDownload } from './utils/formatUtils';
-import { SEED_DOCUMENTS } from './utils/seedDocs';
 import {
+  ACTIVE_DOC_KEY,
+  DOCS_STORAGE_KEY,
+  PLUGINS_CUSTOM_KEY,
+  PLUGINS_ENABLED_KEY,
+  PREFS_STORAGE_KEY,
+  loadCustomManifests,
   loadDocsFromIndexedDb,
+  loadEnabledPluginIds,
+  loadLocalDocs,
+  loadLocalPrefs,
   mergeHydratedDocs,
   saveDocsToIndexedDb,
 } from './services/localDocStore';
@@ -94,74 +101,7 @@ const SettingsModal = lazy(() =>
   }))
 );
 
-const DOCS_STORAGE_KEY = 'mojian_markdown_docs_v1';
-const PREFS_STORAGE_KEY = 'mojian_markdown_prefs_v1';
-const ACTIVE_DOC_KEY = 'mojian_markdown_active_doc_v1';
-const PLUGINS_ENABLED_KEY = 'mojian_enabled_plugins_v2';
-const PLUGINS_CUSTOM_KEY = 'mojian_custom_plugins_v2';
-
 type MobileView = 'docs' | 'editor' | 'settings';
-
-const DEFAULT_PREFS: WorkspacePreferences = {
-  themeId: 'minimal-light',
-  colorMode: 'light',
-  customTheme: DEFAULT_CUSTOM_THEME,
-  fontSize: 15,
-  lineHeight: 1.75,
-  editorFont: 'sans',
-  previewWidth: 860,
-  shortcuts: { ...DEFAULT_SHORTCUTS },
-};
-
-function loadLocalDocs(): MarkdownDoc[] {
-  try {
-    const raw = localStorage.getItem(DOCS_STORAGE_KEY);
-    if (!raw) return SEED_DOCUMENTS;
-    const parsed = JSON.parse(raw) as MarkdownDoc[];
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-  } catch {
-    // Fallback to seed documents
-  }
-  return SEED_DOCUMENTS;
-}
-
-function loadLocalPrefs(): WorkspacePreferences {
-  try {
-    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_PREFS;
-    const parsed = JSON.parse(raw) as Partial<WorkspacePreferences>;
-    return {
-      ...DEFAULT_PREFS,
-      ...parsed,
-      customTheme: { ...DEFAULT_CUSTOM_THEME, ...(parsed.customTheme || {}) },
-      shortcuts: { ...DEFAULT_SHORTCUTS, ...(parsed.shortcuts || {}) },
-    };
-  } catch {
-    return DEFAULT_PREFS;
-  }
-}
-
-function loadCustomManifests(): CustomPluginManifest[] {
-  try {
-    const raw = localStorage.getItem(PLUGINS_CUSTOM_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as CustomPluginManifest[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadEnabledPluginIds(): string[] {
-  try {
-    const raw = localStorage.getItem(PLUGINS_ENABLED_KEY);
-    if (!raw) return loadCustomManifests().map((m) => m.id);
-    const parsed = JSON.parse(raw) as string[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
 
 function normalizeLocalPath(fp?: string): string {
   return (fp || '').trim().replace(/\\/g, '/').toLowerCase();
@@ -1104,6 +1044,18 @@ export default function App() {
     handleExportMd,
   ]);
 
+  useEffect(() => {
+    if (!mobileExportSheetOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMobileExportSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileExportSheetOpen]);
+
   const handleJumpToHeading = (heading: HeadingItem) => {
     liveEditorRef.current?.jumpToHeading(heading);
   };
@@ -1131,6 +1083,9 @@ export default function App() {
       setActiveDocId(imported.id);
       scheduleDocCloudSave(imported);
       showToast(`已导入「${title}」`);
+    };
+    reader.onerror = () => {
+      showToast(`读取文件「${file.name}」失败，请确认文件可读`);
     };
     reader.readAsText(file, 'utf-8');
   };
@@ -1824,53 +1779,59 @@ export default function App() {
         )}
 
         {/* Direct Graphical Diagram Editor (Lazy-loaded for fast cold startup) */}
-        {diagramSession.open && (
-          <Suspense fallback={null}>
-            <GraphicalDiagramEditor
-              open={diagramSession.open}
-              colorMode={resolvedTheme.mode}
-              initialCode={diagramSession.initialCode}
-              isEditingExisting={Boolean(diagramSession.onSaveCallback)}
-              onClose={() => setDiagramSession({ open: false })}
-              onSave={(nextMermaidCode) => {
-                if (diagramSession.onSaveCallback) {
-                  diagramSession.onSaveCallback(nextMermaidCode);
-                  showToast('图表已更新');
-                } else {
-                  liveEditorRef.current?.insertMermaid(nextMermaidCode);
-                  showToast('已插入图形图表');
-                }
-              }}
-            />
-          </Suspense>
-        )}
+        <AnimatePresence>
+          {diagramSession.open && (
+            <Suspense key="diagram-editor-suspense" fallback={null}>
+              <GraphicalDiagramEditor
+                key="diagram-editor"
+                open={diagramSession.open}
+                colorMode={resolvedTheme.mode}
+                initialCode={diagramSession.initialCode}
+                isEditingExisting={Boolean(diagramSession.onSaveCallback)}
+                onClose={() => setDiagramSession({ open: false })}
+                onSave={(nextMermaidCode) => {
+                  if (diagramSession.onSaveCallback) {
+                    diagramSession.onSaveCallback(nextMermaidCode);
+                    showToast('图表已更新');
+                  } else {
+                    liveEditorRef.current?.insertMermaid(nextMermaidCode);
+                    showToast('已插入图形图表');
+                  }
+                }}
+              />
+            </Suspense>
+          )}
+        </AnimatePresence>
 
         {/* Desktop Settings Modal (Lazy-loaded; hidden on mobile where MobileSettingsView handles settings) */}
-        {!isMobile && settingsOpen && (
-          <Suspense fallback={null}>
-            <SettingsModal
-              open={settingsOpen}
-              initialTab={settingsTab}
-              prefs={prefs}
-              user={user}
-              syncState={syncState}
-              syncMessage={syncMessage}
-              allPlugins={allPlugins}
-              enabledPluginIds={enabledPluginIds}
-              customManifests={customManifests}
-              pluginThemes={pluginThemes}
-              updater={updater}
-              onTogglePlugin={handleTogglePlugin}
-              onInstallCustomPlugin={handleInstallCustomPlugin}
-              onRemoveCustomPlugin={handleRemoveCustomPlugin}
-              onClose={() => setSettingsOpen(false)}
-              onUpdatePrefs={handleUpdatePrefs}
-              onSignIn={handleSignIn}
-              onSignOut={handleSignOut}
-              onForceSync={handleForceSync}
-            />
-          </Suspense>
-        )}
+        <AnimatePresence>
+          {!isMobile && settingsOpen && (
+            <Suspense key="settings-modal-suspense" fallback={null}>
+              <SettingsModal
+                key="settings-modal"
+                open={settingsOpen}
+                initialTab={settingsTab}
+                prefs={prefs}
+                user={user}
+                syncState={syncState}
+                syncMessage={syncMessage}
+                allPlugins={allPlugins}
+                enabledPluginIds={enabledPluginIds}
+                customManifests={customManifests}
+                pluginThemes={pluginThemes}
+                updater={updater}
+                onTogglePlugin={handleTogglePlugin}
+                onInstallCustomPlugin={handleInstallCustomPlugin}
+                onRemoveCustomPlugin={handleRemoveCustomPlugin}
+                onClose={() => setSettingsOpen(false)}
+                onUpdatePrefs={handleUpdatePrefs}
+                onSignIn={handleSignIn}
+                onSignOut={handleSignOut}
+                onForceSync={handleForceSync}
+              />
+            </Suspense>
+          )}
+        </AnimatePresence>
 
         {/* Persistent Storage Quota Overflow Warning */}
         {storageWarning && (

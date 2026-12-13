@@ -123,7 +123,10 @@ export function useAppUpdater(onNotify?: (msg: string) => void): AppUpdaterContr
     setStatusNotice(null);
     setProgress(null);
     try {
-      const res = await downloadAndApplyUpdate(updateInfo?.download_url);
+      const res = await downloadAndApplyUpdate(updateInfo?.download_url, {
+        apiAssetUrl: updateInfo?.api_asset_url,
+        assetName: updateInfo?.asset_name,
+      });
       setStatusNotice(res.message);
       onNotify?.(res.message);
       if (!res.will_restart) {
@@ -134,7 +137,7 @@ export function useAppUpdater(onNotify?: (msg: string) => void): AppUpdaterContr
       setProgress(null);
       setErrorMessage(`更新失败：${formatErrorChain(err)}`);
     }
-  }, [updating, updateInfo?.download_url, onNotify]);
+  }, [updating, updateInfo?.download_url, updateInfo?.api_asset_url, updateInfo?.asset_name, onNotify]);
 
   const saveSettings = useCallback(
     async (repo: string, githubToken: string | null, clearToken: boolean): Promise<boolean> => {

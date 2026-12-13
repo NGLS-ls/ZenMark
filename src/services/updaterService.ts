@@ -15,6 +15,19 @@ import {
   validateRepoSlug,
 } from '../utils/updaterLogic';
 
+function isAllowedGithubApiAssetUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'api.github.com' &&
+      /^\/repos\/[^/]+\/[^/]+\/releases\/assets\/\d+$/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 declare const __APP_VERSION__: string | undefined;
 declare const __DEFAULT_GITHUB_REPO__: string | undefined;
 
@@ -298,7 +311,9 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
     asset_name: primaryAsset?.name || null,
     asset_size: typeof primaryAsset?.size === 'number' ? primaryAsset.size : null,
     download_url: primaryAsset?.browser_download_url || null,
+    api_asset_url: primaryAsset?.url || null,
     checksum_url: checksumAsset?.browser_download_url || null,
+    checksum_api_url: checksumAsset?.url || null,
     detail: hasUpdate
       ? primaryAsset
         ? platform === 'android'
@@ -310,12 +325,53 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
 }
 
 export async function downloadAndApplyUpdate(
-  fallbackDownloadUrl?: string | null
+  fallbackDownloadUrl?: string | null,
+  options?: {
+    apiAssetUrl?: string | null;
+    assetName?: string | null;
+  }
 ): Promise<ApplyUpdateResult> {
   const desktop = getElectronUpdater();
   if (desktop) {
     return desktop.downloadAndApply();
   }
+
+  const { token } = readWebUpdaterConfig();
+  const apiAssetUrl = options?.apiAssetUrl?.trim() || '';
+
+  // For private GitHub repositories on Web/Android, browser_download_url returns 404 without session cookies;
+  // fetch via GitHub API asset endpoint with Bearer Token and trigger a local Blob download.
+  if (token && apiAssetUrl && isAllowedGithubApiAssetUrl(apiAssetUrl)) {
+    const resp = await fetchWithRetry(
+      apiAssetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/octet-stream',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      },
+      '下载私有仓库更新安装包失败'
+    );
+    if (!resp.ok) {
+      throw new Error(`私有仓库资产下载失败（HTTP ${resp.status}），请检查 GitHub Token 权限。`);
+    }
+    const blob = await resp.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = (options?.assetName || 'MoJian-Update-Package').replace(/[<>:"/\\|?*]/g, '_');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+    return {
+      will_restart: false,
+      message: '已通过鉴权通道下载新版安装包，下载完成后请打开安装覆盖升级。',
+    };
+  }
+
   if (!fallbackDownloadUrl || !isAllowedExternalUrl(fallbackDownloadUrl)) {
     throw new Error('仅允许从 https://github.com/ 下载官方 Release 安装包。');
   }

@@ -1,4 +1,75 @@
-import type { MarkdownDoc } from '../types/editor';
+import type { MarkdownDoc, WorkspacePreferences } from '../types/editor';
+import type { CustomPluginManifest } from '../plugins/pluginApi';
+import { DEFAULT_CUSTOM_THEME } from '../utils/themes';
+import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
+import { SEED_DOCUMENTS } from '../utils/seedDocs';
+
+export const DOCS_STORAGE_KEY = 'mojian_markdown_docs_v1';
+export const PREFS_STORAGE_KEY = 'mojian_markdown_prefs_v1';
+export const ACTIVE_DOC_KEY = 'mojian_markdown_active_doc_v1';
+export const PLUGINS_ENABLED_KEY = 'mojian_enabled_plugins_v2';
+export const PLUGINS_CUSTOM_KEY = 'mojian_custom_plugins_v2';
+
+export const DEFAULT_PREFS: WorkspacePreferences = {
+  themeId: 'minimal-light',
+  colorMode: 'light',
+  customTheme: DEFAULT_CUSTOM_THEME,
+  fontSize: 15,
+  lineHeight: 1.75,
+  editorFont: 'sans',
+  previewWidth: 860,
+  shortcuts: { ...DEFAULT_SHORTCUTS },
+};
+
+export function loadLocalDocs(): MarkdownDoc[] {
+  try {
+    const raw = localStorage.getItem(DOCS_STORAGE_KEY);
+    if (!raw) return SEED_DOCUMENTS;
+    const parsed = JSON.parse(raw) as MarkdownDoc[];
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // Fallback to seed documents
+  }
+  return SEED_DOCUMENTS;
+}
+
+export function loadLocalPrefs(): WorkspacePreferences {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    const parsed = JSON.parse(raw) as Partial<WorkspacePreferences>;
+    return {
+      ...DEFAULT_PREFS,
+      ...parsed,
+      customTheme: { ...DEFAULT_CUSTOM_THEME, ...(parsed.customTheme || {}) },
+      shortcuts: { ...DEFAULT_SHORTCUTS, ...(parsed.shortcuts || {}) },
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+export function loadCustomManifests(): CustomPluginManifest[] {
+  try {
+    const raw = localStorage.getItem(PLUGINS_CUSTOM_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as CustomPluginManifest[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function loadEnabledPluginIds(): string[] {
+  try {
+    const raw = localStorage.getItem(PLUGINS_ENABLED_KEY);
+    if (!raw) return loadCustomManifests().map((m) => m.id);
+    const parsed = JSON.parse(raw) as string[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 const IDB_NAME = 'mojian_local_store_v1';
 const IDB_VERSION = 1;

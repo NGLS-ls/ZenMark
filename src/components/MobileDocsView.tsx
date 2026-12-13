@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   FilePlus2,
@@ -7,7 +7,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { MarkdownDoc } from '../types/editor';
+import type { DocStats, MarkdownDoc } from '../types/editor';
 import { computeDocStats } from '../utils/docOutline';
 import { formatRelativeTime } from '../utils/formatUtils';
 
@@ -33,6 +33,32 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
   const [queryText, setQueryText] = useState('');
   const [selectedFolder, setSelectedFolder] = useState<string>('全部');
   const [deleteConfirmDoc, setDeleteConfirmDoc] = useState<MarkdownDoc | null>(null);
+
+  const statsCacheRef = useRef<Map<string, { content: string; stats: DocStats; snippet: string }>>(
+    new Map()
+  );
+
+  const docMetaMap = useMemo(() => {
+    const prevCache = statsCacheRef.current;
+    const nextCache = new Map<string, { content: string; stats: DocStats; snippet: string }>();
+    for (const doc of docs) {
+      const cached = prevCache.get(doc.id);
+      if (cached && cached.content === doc.content) {
+        nextCache.set(doc.id, cached);
+      } else {
+        const stats = computeDocStats(doc.content);
+        const snippet = doc.content
+          .replace(/^#+\s+/gm, '')
+          .replace(/```[\s\S]*?```/g, '[代码块]')
+          .replace(/[*_`>#-]/g, '')
+          .trim()
+          .slice(0, 68);
+        nextCache.set(doc.id, { content: doc.content, stats, snippet });
+      }
+    }
+    statsCacheRef.current = nextCache;
+    return nextCache;
+  }, [docs]);
 
   const folders = useMemo(() => {
     const set = new Set<string>(['全部']);
@@ -150,13 +176,9 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
         ) : (
           filteredDocs.map((doc) => {
             const isActive = doc.id === activeDocId;
-            const stats = computeDocStats(doc.content);
-            const snippet = doc.content
-              .replace(/^#+\s+/gm, '')
-              .replace(/```[\s\S]*?```/g, '[代码块]')
-              .replace(/[*_`>#-]/g, '')
-              .trim()
-              .slice(0, 68);
+            const meta = docMetaMap.get(doc.id);
+            const stats = meta?.stats ?? computeDocStats(doc.content);
+            const snippet = meta?.snippet ?? '';
 
             return (
               <motion.div

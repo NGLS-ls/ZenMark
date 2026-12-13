@@ -67,7 +67,6 @@ import {
   Table2,
   Trash2,
   Unlink,
-  X,
 } from 'lucide-react';
 import type { HeadingItem } from '../types/editor';
 import type { MarkdownEditCommand } from '../utils/shortcuts';
@@ -89,6 +88,12 @@ import {
   MermaidBlockExtension,
 } from './editor/CustomNodes';
 import { ImageInsertModal, LinkEditModal } from './editor/EditorMediaModals';
+import {
+  LinkActionBar,
+  SlashCommandModal,
+  TableActionBar,
+  type SlashMenuItem,
+} from './editor/EditorOverlayBars';
 
 const lowlight = createLowlight(common);
 
@@ -928,7 +933,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       );
     }, [allSlashItems, slashQuery]);
 
-    const executeSlashItem = (item: BuiltinSlashItem) => {
+    const executeSlashItem = (item: SlashMenuItem) => {
       setSlashOpen(false);
       removeTrailingSlashTrigger();
       item.run();
@@ -1859,132 +1864,26 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       >
         {/* Contextual Link Action Bar — tap/select any link on mobile or desktop to jump, copy, or edit */}
         {activeLink && editor && (
-          <div
-            role="toolbar"
-            aria-label="链接快捷操作栏"
-            className="flex items-center gap-1.5 px-3 sm:px-4 py-1.5 text-xs overflow-x-auto shrink-0 no-print"
-            style={{
-              backgroundColor: 'var(--md-surface)',
-              borderBottom: '1px solid var(--md-border)',
-            }}
-          >
-            <Link2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--md-accent)' }} />
-            <span
-              className="truncate max-w-[160px] sm:max-w-[340px] font-mono text-[11px]"
-              style={{ color: 'var(--md-muted)' }}
-              title={activeLink.href}
-            >
-              {activeLink.href}
-            </span>
-            <button
-              type="button"
-              onClick={() => void handleOpenLink(activeLink.href)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-white font-medium cursor-pointer whitespace-nowrap shrink-0"
-              style={{ backgroundColor: 'var(--md-accent)' }}
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>打开链接</span>
-              <span className="hidden md:inline opacity-80 text-[10px]">(Ctrl+点击)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void writeClipboardSafe(activeLink.href, '已复制链接地址')}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>复制</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => openLinkModal(activeLink.href)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              <Pencil className="w-3.5 h-3.5" />
-              <span>编辑</span>
-            </button>
-            {activeLink.fromMark && (
-              <button
-                type="button"
-                onClick={() => editor.chain().focus().extendMarkRange('link').unsetLink().run()}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-red-600 dark:text-red-400 cursor-pointer whitespace-nowrap shrink-0"
-                style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-              >
-                <Unlink className="w-3.5 h-3.5" />
-                <span>取消链接</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setActiveLink(null)}
-              aria-label="关闭链接操作栏"
-              className="ml-auto p-1 rounded-md cursor-pointer shrink-0 opacity-70 hover:opacity-100"
-              style={{ color: 'var(--md-muted)' }}
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          <LinkActionBar
+            href={activeLink.href}
+            fromMark={activeLink.fromMark}
+            onOpen={() => void handleOpenLink(activeLink.href)}
+            onCopy={() => void writeClipboardSafe(activeLink.href, '已复制链接地址')}
+            onEdit={() => openLinkModal(activeLink.href)}
+            onUnset={() => editor.chain().focus().extendMarkRange('link').unsetLink().run()}
+            onClose={() => setActiveLink(null)}
+          />
         )}
 
         {/* Contextual Table Editing Bar — appears cleanly whenever cursor is inside a table */}
         {inTable && editor && (
-          <div
-            role="toolbar"
-            aria-label="表格快捷编辑栏"
-            className="flex items-center gap-1.5 px-4 py-1.5 text-xs overflow-x-auto shrink-0 no-print"
-            style={{
-              backgroundColor: 'var(--md-surface)',
-              borderBottom: '1px solid var(--md-border)',
-            }}
-          >
-            <span className="font-medium mr-1 whitespace-nowrap" style={{ color: 'var(--md-muted)' }}>
-              表格操作：
-            </span>
-            <button
-              type="button"
-              onClick={() => editor.chain().focus().addRowAfter().run()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              <Rows3 className="w-3.5 h-3.5" />
-              下方插行
-            </button>
-            <button
-              type="button"
-              onClick={() => editor.chain().focus().addColumnAfter().run()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              <Columns3 className="w-3.5 h-3.5" />
-              右侧插列
-            </button>
-            <button
-              type="button"
-              onClick={() => editor.chain().focus().deleteRow().run()}
-              className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              删除当前行
-            </button>
-            <button
-              type="button"
-              onClick={() => editor.chain().focus().deleteColumn().run()}
-              className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              删除当前列
-            </button>
-            <button
-              type="button"
-              onClick={() => editor.chain().focus().deleteTable().run()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-red-600 dark:text-red-400 cursor-pointer whitespace-nowrap ml-auto"
-              style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              删除表格
-            </button>
-          </div>
+          <TableActionBar
+            onAddRowAfter={() => editor.chain().focus().addRowAfter().run()}
+            onAddColumnAfter={() => editor.chain().focus().addColumnAfter().run()}
+            onDeleteRow={() => editor.chain().focus().deleteRow().run()}
+            onDeleteColumn={() => editor.chain().focus().deleteColumn().run()}
+            onDeleteTable={() => editor.chain().focus().deleteTable().run()}
+          />
         )}
 
         {/* Unified Full-Canvas Live WYSIWYG Markdown Document */}
@@ -2014,100 +1913,19 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           onClose={() => setCtxMenu((prev) => ({ ...prev, open: false }))}
         />
 
-        {/* Slash Command / Plugin Palette Modal */}
-        {slashOpen && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="斜杠命令与插件菜单"
-            className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4 bg-black/25"
-            onClick={() => setSlashOpen(false)}
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-2xl shadow-2xl overflow-hidden"
-              style={{
-                backgroundColor: 'var(--md-bg)',
-                border: '1px solid var(--md-border)',
-                color: 'var(--md-text)',
-              }}
-            >
-              <div
-                className="px-3.5 py-2.5 flex items-center gap-2"
-                style={{ borderBottom: '1px solid var(--md-border)' }}
-              >
-                <Plus className="w-4 h-4 shrink-0" style={{ color: 'var(--md-accent)' }} />
-                <input
-                  type="text"
-                  autoFocus
-                  value={slashQuery}
-                  onChange={(e) => {
-                    setSlashQuery(e.target.value);
-                    setSlashIndex(0);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      setSlashOpen(false);
-                      editor?.commands.focus();
-                    } else if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      setSlashIndex((i) => Math.min(filteredSlashItems.length - 1, i + 1));
-                    } else if (e.key === 'ArrowUp') {
-                      e.preventDefault();
-                      setSlashIndex((i) => Math.max(0, i - 1));
-                    } else if (e.key === 'Enter' && filteredSlashItems[slashIndex]) {
-                      e.preventDefault();
-                      executeSlashItem(filteredSlashItems[slashIndex]);
-                    }
-                  }}
-                  placeholder="搜索 Markdown 模块或插件命令（如 表格、图表、目录、会议）..."
-                  aria-label="筛选命令"
-                  className="flex-1 bg-transparent text-xs outline-none"
-                />
-              </div>
-
-              <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
-                {filteredSlashItems.length === 0 ? (
-                  <div className="py-6 text-center text-xs" style={{ color: 'var(--md-muted)' }}>
-                    没有匹配的命令或插件指令
-                  </div>
-                ) : (
-                  filteredSlashItems.map((item, idx) => {
-                    const active = idx === slashIndex;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onMouseEnter={() => setSlashIndex(idx)}
-                        onClick={() => executeSlashItem(item)}
-                        className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-left transition-colors cursor-pointer"
-                        style={{
-                          backgroundColor: active ? 'var(--md-surface)' : 'transparent',
-                        }}
-                      >
-                        <span
-                          className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: 'var(--md-surface-alt)',
-                            color: item.category === '插件扩展' ? 'var(--md-accent)' : 'var(--md-text)',
-                          }}
-                        >
-                          {item.icon}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium truncate">{item.title}</div>
-                          <div className="text-[11px] truncate" style={{ color: 'var(--md-muted)' }}>
-                            {item.category} · {item.description}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+        <SlashCommandModal
+          open={slashOpen}
+          query={slashQuery}
+          activeIndex={slashIndex}
+          items={filteredSlashItems as SlashMenuItem[]}
+          onChangeQuery={setSlashQuery}
+          onChangeActiveIndex={setSlashIndex}
+          onSelect={(item) => executeSlashItem(item)}
+          onClose={(refocus) => {
+            setSlashOpen(false);
+            if (refocus) editor?.commands.focus();
+          }}
+        />
 
         <ImageInsertModal
           open={imageModalOpen}

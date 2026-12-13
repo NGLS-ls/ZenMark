@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -15,9 +15,8 @@ import {
   Search,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
-import type { HeadingItem, MarkdownDoc } from '../types/editor';
+import type { DocStats, HeadingItem, MarkdownDoc } from '../types/editor';
 import { computeDocStats } from '../utils/docOutline';
 import { formatRelativeTime } from '../utils/formatUtils';
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu';
@@ -39,7 +38,6 @@ interface SidebarProps {
   onRevealInExplorer?: (filePath: string) => void;
   onImportFile: () => void;
   onJumpToHeading: (heading: HeadingItem) => void;
-  onCloseMobile?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
@@ -59,7 +57,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onRevealInExplorer,
   onImportFile,
   onJumpToHeading,
-  onCloseMobile,
 }) => {
   const [tab, setTab] = useState<'docs' | 'outline'>('docs');
   const [queryText, setQueryText] = useState('');
@@ -75,6 +72,27 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     y: number;
     items: ContextMenuEntry[];
   }>({ open: false, x: 0, y: 0, items: [] });
+
+  const statsCacheRef = useRef<Map<string, { content: string; stats: DocStats }>>(new Map());
+
+  const docStatsMap = useMemo(() => {
+    const prevCache = statsCacheRef.current;
+    const nextCache = new Map<string, { content: string; stats: DocStats }>();
+    const map = new Map<string, DocStats>();
+    for (const doc of docs) {
+      const cached = prevCache.get(doc.id);
+      if (cached && cached.content === doc.content) {
+        nextCache.set(doc.id, cached);
+        map.set(doc.id, cached.stats);
+      } else {
+        const computed = computeDocStats(doc.content);
+        nextCache.set(doc.id, { content: doc.content, stats: computed });
+        map.set(doc.id, computed);
+      }
+    }
+    statsCacheRef.current = nextCache;
+    return map;
+  }, [docs]);
 
   const folders = useMemo(() => {
     const set = new Set<string>(['全部']);
@@ -349,17 +367,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           >
             <FilePlus2 className="w-4 h-4" />
           </button>
-          {onCloseMobile && (
-            <button
-              type="button"
-              onClick={onCloseMobile}
-              aria-label="关闭文档抽屉"
-              className="p-2 rounded-lg md:hidden cursor-pointer"
-              style={{ color: 'var(--md-muted)' }}
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
         </div>
       </div>
 
@@ -441,7 +448,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               filteredDocs.map((doc) => {
                 const isActive = doc.id === activeDocId;
                 const isRenaming = renamingDocId === doc.id;
-                const stats = computeDocStats(doc.content);
+                const stats = docStatsMap.get(doc.id) ?? computeDocStats(doc.content);
                 return (
                   <div
                     key={doc.id}
@@ -487,7 +494,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                         type="button"
                         onClick={() => {
                           onSelectDoc(doc.id);
-                          onCloseMobile?.();
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'F2') {
@@ -579,7 +585,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 type="button"
                 onClick={() => {
                   onJumpToHeading(h);
-                  onCloseMobile?.();
                 }}
                 className="w-full text-left py-1.5 pr-3 rounded-md text-xs truncate transition-colors cursor-pointer hover:opacity-80"
                 style={{
