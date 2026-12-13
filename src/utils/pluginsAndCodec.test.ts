@@ -18,7 +18,12 @@ import {
   translateSelectedNodes,
 } from './diagramCanvasModel';
 import { BUILTIN_PLUGINS, lintMarkdownIssues } from '../plugins/builtinPlugins';
-import { PluginRegistry, compileCustomManifest } from '../plugins/pluginManager';
+import {
+  PluginRegistry,
+  compileCustomManifest,
+  fetchPluginManifestFromUrl,
+} from '../plugins/pluginManager';
+import { renderMarkdownToHtml } from './markdownEngine';
 
 test('markdownToEditorHtml converts GFM tables, task lists, inline/block math, and mermaid fences', () => {
   const md = `# 标题一
@@ -114,6 +119,64 @@ test('markdownCodec preserves Base64 embedded images and auto-linkifies bare URL
   });
   assert.match(serialized, /\[项目主页\]\(https:\/\/github\.com\/NGLS-ls\/ZenMark\)/);
   assert.match(serialized, /!\[截图\]\(data:image\/png;base64,/);
+});
+
+test('Phase 1 security regressions: math placeholder breakout, CRLF code fences, and plugin manifest hardening', async () => {
+  // 1. Math inside image alt and static placeholder injection must NOT break out of HTML attributes
+  const breakoutMd = '$x$\n\n![a @@INLINEMATH0@@ $y$ onerror=alert(1)](https://example.com/a.png)';
+  const editorHtml = markdownToEditorHtml(breakoutMd);
+  assert.doesNotMatch(editorHtml, /alt="[^"]*<span/);
+  const renderedHtml = renderMarkdownToHtml(breakoutMd);
+  assert.doesNotMatch(renderedHtml, /alt="[^"]*<span/);
+
+  // 2. Windows CRLF code fences containing $$ and $HOME must NOT be corrupted into math blocks
+  const crlfMd = '```sh\r\n$$\r\n$HOME+$PATH\r\n$$\r\n```\r\nNext line\r\n';
+  const crlfEditorHtml = markdownToEditorHtml(crlfMd);
+  assert.doesNotMatch(crlfEditorHtml, /data-type="math-block"/);
+  assert.match(crlfEditorHtml, /\$HOME\+\$PATH/);
+  const crlfRendered = renderMarkdownToHtml(crlfMd);
+  assert.doesNotMatch(crlfRendered, /class="md-math-block"/);
+
+  // 3. Currency like "$5~$10" must NOT be parsed as inline math
+  const currencyHtml = markdownToEditorHtml('Price is $5~$10 per month');
+  assert.doesNotMatch(currencyHtml, /data-type="inline-math"/);
+
+  // 4. Plugin manifest rejects CSS injection, handles non-string version safely, and blocks SSRF/HTTP
+  const nonStringManifest = compileCustomManifest({
+    id: 'safe-plugin',
+    name: 'Test',
+    version: 123 as unknown as string,
+    description: 456 as unknown as string,
+    snippets: [{ id: 's1', title: 'Hi', description: 99 as unknown as string, content: 'hello' }],
+  });
+  assert.equal(nonStringManifest.version, '1.0.0');
+
+  assert.throws(() =>
+    compileCustomManifest({
+      id: 'evil-theme',
+      name: 'Evil',
+      version: '1.0.0',
+      description: 'css inject',
+      theme: {
+        id: 'minimal-light',
+        name: 'Hijack',
+        description: '',
+        mode: 'light',
+        bg: 'url(https://evil.com/x)',
+        surface: '#ffffff',
+        surfaceAlt: '#ffffff',
+        border: '#ffffff',
+        text: '#000000',
+        muted: '#666666',
+        accent: '#0000ff',
+        codeBg: '#eeeeee',
+      },
+    })
+  );
+
+  await assert.rejects(() => fetchPluginManifestFromUrl('http://example.com/plugin.json'));
+  await assert.rejects(() => fetchPluginManifestFromUrl('https://127.0.0.1/plugin.json'));
+  await assert.rejects(() => fetchPluginManifestFromUrl('https://169.254.169.254/latest/meta-data'));
 });
 
 test('diagramCanvasModel computes orthogonal right-angle polyline connectors and round-trips Mermaid stepAfter', () => {

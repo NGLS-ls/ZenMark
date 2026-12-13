@@ -8,6 +8,8 @@ import React, {
   useState,
 } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
+import { EditorState } from '@tiptap/pm/state';
+import { DOMParser as ProseMirrorDOMParser } from '@tiptap/pm/model';
 import StarterKit from '@tiptap/starter-kit';
 import { Table } from '@tiptap/extension-table';
 import TableRow from '@tiptap/extension-table-row';
@@ -295,6 +297,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           autolink: true,
           linkOnPaste: true,
           defaultProtocol: 'https',
+          isAllowedUri: (url) => Boolean(normalizeDocumentLink(url)),
           HTMLAttributes: {
             rel: 'noopener noreferrer',
             target: '_blank',
@@ -450,10 +453,32 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       const docChanged = lastDocIdRef.current !== docId;
       const externalTextChanged = markdown !== lastEmittedMarkdownRef.current;
 
-      if (docChanged || externalTextChanged) {
+      if (docChanged) {
         lastDocIdRef.current = docId;
         lastEmittedMarkdownRef.current = markdown;
+        setActiveLink(null);
+        // Recreate a fresh ProseMirror EditorState so undo/redo history never leaks across documents
+        const container = document.createElement('div');
+        container.innerHTML = markdownToEditorHtml(markdown);
+        const parsedDoc = ProseMirrorDOMParser.fromSchema(editor.state.schema).parse(container);
+        const freshState = EditorState.create({
+          doc: parsedDoc,
+          schema: editor.state.schema,
+          plugins: editor.state.plugins,
+        });
+        editor.view.updateState(freshState);
+        emitFormatState(editor);
+      } else if (externalTextChanged) {
+        lastEmittedMarkdownRef.current = markdown;
+        const { from, to } = editor.state.selection;
         editor.commands.setContent(markdownToEditorHtml(markdown), { emitUpdate: false });
+        const maxPos = editor.state.doc.content.size;
+        if (maxPos > 1) {
+          editor.commands.setTextSelection({
+            from: Math.min(from, maxPos),
+            to: Math.min(to, maxPos),
+          });
+        }
         emitFormatState(editor);
       }
     }, [docId, markdown, editor, emitFormatState]);

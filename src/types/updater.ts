@@ -1,4 +1,4 @@
-export type UpdaterPlatform = 'windows' | 'android' | 'web';
+export type UpdaterPlatform = 'windows' | 'darwin' | 'linux' | 'android' | 'web';
 
 export interface UpdaterSettingsView {
   current_version: string;
@@ -20,6 +20,7 @@ export interface UpdateCheckResult {
   tag_name: string | null;
   has_update: boolean;
   auth_required: boolean;
+  status?: 'up_to_date' | 'update_available' | 'auth_required' | 'rate_limited' | 'error';
   has_token: boolean;
   repo: string;
   platform: UpdaterPlatform;

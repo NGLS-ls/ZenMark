@@ -1,29 +1,126 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 const {
   getUpdaterSettings,
   saveUpdaterSettings,
   checkAppUpdate,
   downloadAndApplyUpdate,
   openExternalUrl,
+  cleanupStaleBackups,
 } = require('./updater.cjs');
-const { extractMarkdownFileArgs, isSafeDocumentLink } = require('./updaterCore.cjs');
+const {
+  DEFAULT_GITHUB_REPO,
+  extractMarkdownFileArgs,
+  canonicalizeSafeDocumentLink,
+  isUncPath,
+  sanitizeFilename,
+  validateRepoSlug,
+} = require('./updaterCore.cjs');
 
 let mainWindow = null;
 let rendererReady = false;
 const pendingOpenedFiles = [];
+const authorizedFilePaths = new Set();
+
+const DIST_INDEX_PATH = path.resolve(__dirname, '..', 'dist', 'index.html');
+const DIST_INDEX_URL = pathToFileURL(DIST_INDEX_PATH).href;
+
+function normalizePathKey(rawPath) {
+  const resolved = path.resolve(rawPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function authorizeFilePath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string' || isUncPath(rawPath)) return null;
+  try {
+    const resolved = path.resolve(rawPath);
+    let canonical = resolved;
+    if (fs.existsSync(resolved)) {
+      canonical = fs.realpathSync(resolved);
+    }
+    authorizedFilePaths.add(normalizePathKey(resolved));
+    authorizedFilePaths.add(normalizePathKey(canonical));
+    return canonical;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthorizedFilePath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string' || isUncPath(rawPath)) return false;
+  try {
+    const resolved = path.resolve(rawPath);
+    if (authorizedFilePaths.has(normalizePathKey(resolved))) return true;
+    if (fs.existsSync(resolved)) {
+      const canonical = fs.realpathSync(resolved);
+      return authorizedFilePaths.has(normalizePathKey(canonical));
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function getValidatedDevUrl() {
+  if (app.isPackaged || !process.env.ELECTRON_DEV_URL) return null;
+  try {
+    const parsed = new URL(process.env.ELECTRON_DEV_URL);
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isTrustedAppUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const devUrl = getValidatedDevUrl();
+  if (devUrl) {
+    try {
+      return new URL(rawUrl).origin === new URL(devUrl).origin;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'file:') return false;
+    const expectedBase = DIST_INDEX_URL.split('#')[0].split('?')[0];
+    const actualBase = parsed.href.split('#')[0].split('?')[0];
+    return process.platform === 'win32'
+      ? actualBase.toLowerCase() === expectedBase.toLowerCase()
+      : actualBase === expectedBase;
+  } catch {
+    return false;
+  }
+}
+
+function assertTrustedSender(event) {
+  const frameUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+  if (!isTrustedAppUrl(frameUrl)) {
+    throw new Error('安全策略拦截：拒绝来自非受信任来源的 IPC 调用。');
+  }
+}
 
 function readLocalMarkdownFile(rawFilePath) {
+  if (!rawFilePath || typeof rawFilePath !== 'string' || isUncPath(rawFilePath)) return null;
   try {
     const resolved = path.resolve(rawFilePath);
     if (!fs.existsSync(resolved)) return null;
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return null;
-    const content = fs.readFileSync(resolved, 'utf8');
+    const canonical = authorizeFilePath(resolved) || resolved;
+    const content = fs.readFileSync(canonical, 'utf8');
     return {
-      filePath: resolved,
-      name: path.basename(resolved, path.extname(resolved)) || '未命名文档',
+      filePath: canonical,
+      name: path.basename(canonical, path.extname(canonical)) || '未命名文档',
       content,
     };
   } catch {
@@ -38,9 +135,9 @@ function enqueueOrDispatchFile(rawFilePath) {
   if (rendererReady && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('file:opened', payload);
   } else {
-    const normalized = payload.filePath.toLowerCase();
+    const normalized = normalizePathKey(payload.filePath);
     const existingIdx = pendingOpenedFiles.findIndex(
-      (item) => item.filePath.toLowerCase() === normalized
+      (item) => normalizePathKey(item.filePath) === normalized
     );
     if (existingIdx >= 0) {
       pendingOpenedFiles[existingIdx] = payload;
@@ -57,25 +154,29 @@ function ingestArgvFiles(argv) {
   }
 }
 
-// Single-instance lock so double-clicking .md files opens inside the existing window
-const gotSingleInstanceLock = app.requestSingleInstanceLock();
-if (!gotSingleInstanceLock) {
-  app.quit();
-} else {
-  // Capture cold-start file arguments immediately before ready
-  ingestArgvFiles(process.argv);
+function installSecurityHeaders() {
+  const devUrl = getValidatedDevUrl();
+  const scriptSrc = devUrl ? "'self' 'unsafe-inline'" : "'self'";
+  const connectExtra = devUrl ? ` ${new URL(devUrl).origin} ws://localhost:* ws://127.0.0.1:*` : '';
+  const csp = [
+    "default-src 'self'",
+    `script-src ${scriptSrc}`,
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https: http:",
+    `connect-src 'self'${connectExtra} https://api.github.com https://github.com https://*.githubusercontent.com https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com wss://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com`,
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
 
-  app.on('second-instance', (_event, commandLine) => {
-    ingestArgvFiles(commandLine);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const headers = { ...(details.responseHeaders || {}) };
+    if (isTrustedAppUrl(details.url)) {
+      headers['Content-Security-Policy'] = [csp];
     }
-  });
-
-  app.on('open-file', (event, filePath) => {
-    event.preventDefault();
-    enqueueOrDispatchFile(filePath);
+    callback({ responseHeaders: headers });
   });
 }
 
@@ -94,18 +195,34 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
   mainWindow = win;
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isSafeDocumentLink(url)) {
-      const trimmed = String(url).trim();
-      const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
-      void shell.openExternal(normalized);
+    const safeUrl = canonicalizeSafeDocumentLink(url);
+    if (safeUrl) {
+      void shell.openExternal(safeUrl);
     }
     return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isTrustedAppUrl(url)) {
+      event.preventDefault();
+      const safeUrl = canonicalizeSafeDocumentLink(url);
+      if (safeUrl) {
+        void shell.openExternal(safeUrl);
+      }
+    }
+  });
+
+  win.webContents.on('will-redirect', (event, url) => {
+    if (!isTrustedAppUrl(url)) {
+      event.preventDefault();
+    }
   });
 
   win.webContents.on('did-start-loading', () => {
@@ -127,113 +244,188 @@ function createWindow() {
     }
   });
 
-  if (process.env.ELECTRON_DEV_URL) {
-    win.loadURL(process.env.ELECTRON_DEV_URL);
+  const devUrl = getValidatedDevUrl();
+  if (devUrl) {
+    win.loadURL(devUrl);
   } else {
-    win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    win.loadFile(DIST_INDEX_PATH);
   }
 }
 
-ipcMain.handle('file:consumePending', async () => {
-  rendererReady = true;
-  if (pendingOpenedFiles.length === 0) return [];
-  return pendingOpenedFiles.splice(0, pendingOpenedFiles.length);
-});
-
-ipcMain.handle('dialog:openMarkdown', async () => {
-  const result = await dialog.showOpenDialog({
-    properties: ['openFile'],
-    filters: [{ name: 'Markdown 文件', extensions: ['md', 'markdown', 'mdown', 'txt'] }],
+function registerIpcHandlers() {
+  ipcMain.handle('file:consumePending', async (event) => {
+    assertTrustedSender(event);
+    rendererReady = true;
+    if (pendingOpenedFiles.length === 0) return [];
+    return pendingOpenedFiles.splice(0, pendingOpenedFiles.length);
   });
-  if (result.canceled || !result.filePaths[0]) return null;
-  return readLocalMarkdownFile(result.filePaths[0]);
-});
 
-ipcMain.handle('dialog:saveMarkdown', async (_event, { defaultName, content, filePath }) => {
-  if (filePath && typeof filePath === 'string') {
-    try {
-      fs.writeFileSync(filePath, content, 'utf8');
-      return { saved: true, filePath };
-    } catch {
-      // Fallback to Save Dialog if direct write fails
+  ipcMain.handle('dialog:openMarkdown', async (event) => {
+    assertTrustedSender(event);
+    const result = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: 'Markdown 文件', extensions: ['md', 'markdown', 'mdown', 'mkd', 'txt'] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    return readLocalMarkdownFile(result.filePaths[0]);
+  });
+
+  ipcMain.handle('dialog:saveMarkdown', async (event, payload) => {
+    assertTrustedSender(event);
+    if (!payload || typeof payload.content !== 'string') {
+      return { saved: false, filePath: null };
     }
-  }
-  const result = await dialog.showSaveDialog({
-    defaultPath: `${defaultName || 'document'}.md`,
-    filters: [{ name: 'Markdown 文件', extensions: ['md'] }],
-  });
-  if (result.canceled || !result.filePath) return { saved: false, filePath: null };
-  fs.writeFileSync(result.filePath, content, 'utf8');
-  return { saved: true, filePath: result.filePath };
-});
+    const { defaultName, content, filePath } = payload;
 
-ipcMain.handle('shell:showItemInFolder', async (_event, rawPath) => {
-  if (!rawPath || typeof rawPath !== 'string') return false;
-  try {
-    const resolved = path.resolve(rawPath);
-    if (!fs.existsSync(resolved)) return false;
-    shell.showItemInFolder(resolved);
+    // Only allow silent direct overwrite for paths explicitly authorized by user open/save dialogs or OS argv
+    if (filePath && typeof filePath === 'string' && isAuthorizedFilePath(filePath)) {
+      try {
+        const resolved = path.resolve(filePath);
+        fs.writeFileSync(resolved, content, 'utf8');
+        return { saved: true, filePath: resolved };
+      } catch {
+        // Fallback to Save Dialog if direct write fails
+      }
+    }
+
+    const safeDefault = sanitizeFilename(defaultName, 'document');
+    const result = await dialog.showSaveDialog({
+      defaultPath: `${safeDefault}.md`,
+      filters: [{ name: 'Markdown 文件', extensions: ['md'] }],
+    });
+    if (result.canceled || !result.filePath || isUncPath(result.filePath)) {
+      return { saved: false, filePath: null };
+    }
+    const targetPath = path.resolve(result.filePath);
+    fs.writeFileSync(targetPath, content, 'utf8');
+    authorizeFilePath(targetPath);
+    return { saved: true, filePath: targetPath };
+  });
+
+  ipcMain.handle('shell:showItemInFolder', async (event, rawPath) => {
+    assertTrustedSender(event);
+    if (!rawPath || typeof rawPath !== 'string' || !isAuthorizedFilePath(rawPath)) {
+      return false;
+    }
+    try {
+      const resolved = path.resolve(rawPath);
+      if (!fs.existsSync(resolved)) return false;
+      shell.showItemInFolder(resolved);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('shell:openDocumentLink', async (event, rawUrl) => {
+    assertTrustedSender(event);
+    const safeUrl = canonicalizeSafeDocumentLink(rawUrl);
+    if (!safeUrl) {
+      throw new Error('安全策略拦截：仅允许通过浏览器打开 http://、https:// 或 mailto: 链接。');
+    }
+    await shell.openExternal(safeUrl);
     return true;
-  } catch {
-    return false;
-  }
-});
+  });
 
-ipcMain.handle('shell:openDocumentLink', async (_event, rawUrl) => {
-  if (!isSafeDocumentLink(rawUrl)) {
-    throw new Error('安全策略拦截：仅允许通过浏览器打开 http://、https:// 或 mailto: 链接。');
-  }
-  const trimmed = String(rawUrl).trim();
-  const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
-  await shell.openExternal(normalized);
-  return true;
-});
+  // ==================== GitHub Online Updater IPC ====================
 
-// ==================== GitHub Online Updater IPC ====================
+  ipcMain.handle('updater:getSettings', async (event) => {
+    assertTrustedSender(event);
+    return getUpdaterSettings();
+  });
 
-ipcMain.handle('updater:getSettings', async () => {
-  return getUpdaterSettings();
-});
-
-ipcMain.handle('updater:saveSettings', async (_event, payload) => {
-  return saveUpdaterSettings(payload);
-});
-
-ipcMain.handle('updater:check', async () => {
-  return checkAppUpdate();
-});
-
-ipcMain.handle('updater:downloadAndApply', async () => {
-  const broadcastProgress = (payload) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) {
-        win.webContents.send('updater:progress', payload);
+  ipcMain.handle('updater:saveSettings', async (event, payload) => {
+    assertTrustedSender(event);
+    const current = getUpdaterSettings();
+    const requestedRepo = payload?.repo ? validateRepoSlug(payload.repo) : current.repo;
+    if (
+      requestedRepo !== current.repo &&
+      requestedRepo !== DEFAULT_GITHUB_REPO &&
+      mainWindow &&
+      !mainWindow.isDestroyed()
+    ) {
+      const confirm = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '确认更改在线更新源仓库',
+        message: `即将将更新源仓库更改为 ${requestedRepo}`,
+        detail: '更新源决定了在线更新安装包的下载来源。请仅使用您完全信任的 GitHub 仓库。',
+        buttons: ['确认更改', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+      });
+      if (confirm.response !== 0) {
+        throw new Error('用户取消了更新源仓库变更。');
       }
     }
-  };
+    return saveUpdaterSettings(payload);
+  });
 
-  const cleanupBeforeExit = () => {
-    try {
-      app.releaseSingleInstanceLock();
-    } catch {
-      // Ignore release errors
-    }
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) {
-        win.destroy();
+  ipcMain.handle('updater:check', async (event) => {
+    assertTrustedSender(event);
+    return checkAppUpdate();
+  });
+
+  ipcMain.handle('updater:downloadAndApply', async (event) => {
+    assertTrustedSender(event);
+    const broadcastProgress = (payload) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send('updater:progress', payload);
+        }
       }
+    };
+
+    const cleanupBeforeExit = () => {
+      try {
+        app.releaseSingleInstanceLock();
+      } catch {
+        // Ignore release errors
+      }
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      }
+    };
+
+    return downloadAndApplyUpdate(broadcastProgress, cleanupBeforeExit);
+  });
+
+  ipcMain.handle('updater:openExternalUrl', async (event, rawUrl) => {
+    assertTrustedSender(event);
+    return openExternalUrl(rawUrl);
+  });
+}
+
+// Single-instance lock so double-clicking .md files opens inside the existing window
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  // Capture cold-start file arguments immediately before ready
+  ingestArgvFiles(process.argv);
+
+  app.on('second-instance', (_event, commandLine) => {
+    ingestArgvFiles(commandLine);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
-  };
+  });
 
-  return downloadAndApplyUpdate(broadcastProgress, cleanupBeforeExit);
-});
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    enqueueOrDispatchFile(filePath);
+    if (app.isReady() && (!mainWindow || mainWindow.isDestroyed())) {
+      createWindow();
+    }
+  });
 
-ipcMain.handle('updater:openExternalUrl', async (_event, rawUrl) => {
-  return openExternalUrl(rawUrl);
-});
+  registerIpcHandlers();
 
-if (gotSingleInstanceLock) {
   app.whenReady().then(() => {
+    cleanupStaleBackups();
+    installSecurityHeaders();
     createWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

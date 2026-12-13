@@ -2,7 +2,18 @@ const path = require('path');
 
 const DEFAULT_GITHUB_REPO = 'NGLS-ls/ZenMark';
 const MIN_INSTALLER_BYTES = 1_000_000;
+const MAX_INSTALLER_BYTES = 500 * 1024 * 1024;
 const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+function isUncPath(rawPath) {
+  return typeof rawPath === 'string' && /^(\\\\|\/\/)/.test(rawPath.trim());
+}
+
+function sanitizeFilename(rawName, fallback = 'document') {
+  const base = path.basename(String(rawName || '').trim());
+  const cleaned = base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/^\.+$/, '');
+  return cleaned || fallback;
+}
 
 /**
  * Strictly validate GitHub `owner/repo` slug to prevent URL/path injection.
@@ -117,9 +128,10 @@ function isNewerVersion(currentRaw, candidateRaw) {
 /**
  * Select primary installer asset and SHA256SUMS asset from GitHub Release assets.
  */
-function selectReleaseAssets(assets, platform = 'windows') {
+function selectReleaseAssets(assets, platform = 'windows', options = {}) {
   const list = Array.isArray(assets) ? assets : [];
   const lower = (a) => String(a?.name || '').toLowerCase();
+  const isPortable = Boolean(options?.isPortable);
 
   let primaryAsset = null;
   if (platform === 'android') {
@@ -131,17 +143,20 @@ function selectReleaseAssets(assets, platform = 'windows') {
       null;
   } else {
     const exes = list.filter((a) => lower(a).endsWith('.exe'));
-    primaryAsset =
+    const findSetup = () =>
       exes.find(
         (a) =>
           (lower(a).includes('mojian') || lower(a).includes('zenmark')) &&
           (lower(a).includes('setup') || lower(a).includes('installer'))
-      ) ||
+      );
+    const findPortable = () =>
       exes.find(
         (a) =>
           (lower(a).includes('mojian') || lower(a).includes('zenmark')) &&
           lower(a).includes('portable')
-      ) ||
+      );
+    primaryAsset =
+      (isPortable ? findPortable() || findSetup() : findSetup() || findPortable()) ||
       exes.find((a) => lower(a).includes('mojian') || lower(a).includes('zenmark')) ||
       exes[0] ||
       null;
@@ -200,23 +215,53 @@ function isAllowedExternalUrl(rawUrl) {
 }
 
 /**
- * Safe URL validator for user-authored Markdown links opened in the default browser.
- * Strictly permits http:, https:, and mailto: while blocking file:, javascript:, cmd:, etc.
+ * Strict allowlist for updater asset / checksum downloads (GitHub API & Release CDN only).
  */
-function isSafeDocumentLink(rawUrl) {
+function isAllowedGithubDownloadUrl(rawUrl) {
   try {
-    const trimmed = String(rawUrl || '').trim();
-    if (!trimmed) return false;
-    const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
-    const parsed = new URL(normalized);
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
     return (
-      parsed.protocol === 'https:' ||
-      parsed.protocol === 'http:' ||
-      parsed.protocol === 'mailto:'
+      host === 'github.com' ||
+      host === 'api.github.com' ||
+      host === 'objects.githubusercontent.com' ||
+      host === 'release-assets.githubusercontent.com' ||
+      host.endsWith('.githubusercontent.com')
     );
   } catch {
     return false;
   }
+}
+
+/**
+ * Canonicalize a safe user-authored document URL (http:, https:, mailto:), returning null if disallowed.
+ */
+function canonicalizeSafeDocumentLink(rawUrl) {
+  try {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return null;
+    const normalized = /^www\./i.test(trimmed) ? `https://${trimmed}` : trimmed;
+    const parsed = new URL(normalized);
+    if (
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'http:' ||
+      parsed.protocol === 'mailto:'
+    ) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safe URL validator for user-authored Markdown links opened in the default browser.
+ * Strictly permits http:, https:, and mailto: while blocking file:, javascript:, cmd:, etc.
+ */
+function isSafeDocumentLink(rawUrl) {
+  return canonicalizeSafeDocumentLink(rawUrl) !== null;
 }
 
 /**
@@ -258,27 +303,35 @@ function escapePsSingleQuoted(value) {
 }
 
 /**
- * Build cmd.exe verbatim arguments to spawn PowerShell 5.1 cleanly detached from Node/Electron.
- * NOTE: Direct `spawn('powershell.exe', ..., { detached: true })` sets DETACHED_PROCESS in libuv,
- * causing Windows PowerShell 5.1 to exit silently with code 0 without executing `-File`.
+ * Build cmd.exe verbatim arguments to spawn PowerShell 5.1 cleanly detached from Node/Electron
+ * without interpolating any user/filesystem path into the cmd.exe command line (eliminates
+ * cmd.exe metacharacter injection via `%VAR%`, `&`, `|`, `^`).
+ * The caller MUST pass `ZENMARK_UPDATE_SCRIPT: scriptPath` in child `env`.
  */
-function buildWindowsPsLauncherArgs(psExe, scriptPath) {
-  const safePs = String(psExe || '').replace(/"/g, '');
-  const safeScript = String(scriptPath || '').replace(/"/g, '');
-  const inner = `start "" /min "${safePs}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "${safeScript}"`;
+function buildWindowsPsLauncherArgs(psExe) {
+  const defaultPs = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  const rawPs = String(psExe || '').trim();
+  const safePs = /^[A-Za-z]:\\[^"&|^<>%!]+powershell\.exe$/i.test(rawPs) ? rawPs : defaultPs;
+  const psCommand = "$s = $env:ZENMARK_UPDATE_SCRIPT; if ($s -and (Test-Path -LiteralPath $s)) { & $s }";
+  const encodedCommand = Buffer.from(psCommand, 'utf16le').toString('base64');
+  const inner = `start "" /min "${safePs}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ${encodedCommand}`;
   return ['/d', '/s', '/c', `"${inner}"`];
 }
 
 /**
  * Build Windows PowerShell 5.1 UTF-8 BOM atomic `.bak` hot-swap & auto-rollback script.
  */
-function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
+function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir, expectedSha256 }) {
   const safePid = Number.isInteger(pid) && pid > 0 ? pid : 0;
   const escapedTarget = escapePsSingleQuoted(targetExe);
   const escapedStaged = escapePsSingleQuoted(stagedExe);
   const escapedBackup = escapePsSingleQuoted(`${targetExe}.bak`);
   const escapedWorkDir = escapePsSingleQuoted(workDir);
   const procName = escapePsSingleQuoted(path.win32.basename(targetExe, path.win32.extname(targetExe)));
+  const safeHash =
+    typeof expectedSha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(expectedSha256)
+      ? expectedSha256.toLowerCase()
+      : '';
 
   const scriptBody = [
     "$ErrorActionPreference = 'Stop'",
@@ -288,6 +341,7 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
     `$StagedExe = '${escapedStaged}'`,
     `$BackupExe = '${escapedBackup}'`,
     `$WorkDir = '${escapedWorkDir}'`,
+    `$ExpectedSha256 = '${safeHash}'`,
     "$LogFile = Join-Path (Split-Path -Parent $PSCommandPath) 'apply-update.log'",
     'function Write-Log([string]$msg) {',
     '    try { Add-Content -LiteralPath $LogFile -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 } catch {}',
@@ -306,14 +360,25 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
     '}',
     'Start-Sleep -Milliseconds 600',
     '',
+    'if ($ExpectedSha256 -ne \'\') {',
+    '    $actualHash = (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '    if ($actualHash -ne $ExpectedSha256) {',
+    '        Write-Log "TOCTOU SHA-256 mismatch before swap. Aborting."',
+    '        exit 2',
+    '    }',
+    '}',
+    '',
+    'if (Test-Path -LiteralPath $BackupExe) {',
+    '    try { Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue } catch {}',
+    '}',
     'if (Test-Path -LiteralPath $TargetExe) {',
-    '    Copy-Item -LiteralPath $TargetExe -Destination $BackupExe -Force',
+    '    Move-Item -LiteralPath $TargetExe -Destination $BackupExe -Force',
     '}',
     '',
     '$replaced = $false',
     'for ($attempt = 0; $attempt -lt 20; $attempt++) {',
     '    try {',
-    '        Copy-Item -LiteralPath $StagedExe -Destination $TargetExe -Force',
+    '        Move-Item -LiteralPath $StagedExe -Destination $TargetExe -Force',
     '        $replaced = $true',
     '        break',
     '    } catch {',
@@ -324,12 +389,15 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
     'if (-not $replaced) {',
     '    Write-Log "Overwrite failed, rolling back .bak"',
     '    if (Test-Path -LiteralPath $BackupExe) {',
-    '        try { Copy-Item -LiteralPath $BackupExe -Destination $TargetExe -Force } catch {}',
+    '        try { Move-Item -LiteralPath $BackupExe -Destination $TargetExe -Force } catch {}',
+    '    }',
+    '    if (Test-Path -LiteralPath $TargetExe) {',
+    '        try { Start-Process -FilePath $TargetExe -WorkingDirectory $WorkDir } catch {}',
     '    }',
     '    exit 1',
     '}',
     '',
-    'try { Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue } catch {}',
+    'try { if (Test-Path -LiteralPath $BackupExe) { Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue } } catch {}',
     'Write-Log "Launching updated app"',
     'Start-Process -FilePath $TargetExe -WorkingDirectory $WorkDir',
     'try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}',
@@ -342,12 +410,16 @@ function buildWindowsSwapScript({ pid, targetExe, stagedExe, workDir }) {
 /**
  * Build Windows PowerShell 5.1 UTF-8 BOM script for NSIS silent in-place upgrade & relaunch.
  */
-function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir }) {
+function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir, expectedSha256 }) {
   const safePid = Number.isInteger(pid) && pid > 0 ? pid : 0;
   const escapedInstaller = escapePsSingleQuoted(installerExe);
   const escapedTarget = escapePsSingleQuoted(targetExe);
   const escapedWorkDir = escapePsSingleQuoted(workDir);
   const procName = escapePsSingleQuoted(path.win32.basename(targetExe, path.win32.extname(targetExe)));
+  const safeHash =
+    typeof expectedSha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(expectedSha256)
+      ? expectedSha256.toLowerCase()
+      : '';
 
   const scriptBody = [
     "$ErrorActionPreference = 'Stop'",
@@ -356,6 +428,7 @@ function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir })
     `$TargetExe = '${escapedTarget}'`,
     `$TargetProcName = '${procName}'`,
     `$WorkDir = '${escapedWorkDir}'`,
+    `$ExpectedSha256 = '${safeHash}'`,
     "$LogFile = Join-Path (Split-Path -Parent $PSCommandPath) 'apply-update.log'",
     'function Write-Log([string]$msg) {',
     '    try { Add-Content -LiteralPath $LogFile -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 } catch {}',
@@ -379,6 +452,15 @@ function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir })
     '    Start-Sleep -Milliseconds 500',
     '}',
     'Start-Sleep -Milliseconds 800',
+    '',
+    '# 2.5 Re-verify SHA-256 right before execution to close TOCTOU window',
+    'if ($ExpectedSha256 -ne \'\') {',
+    '    $actualHash = (Get-FileHash -LiteralPath $InstallerExe -Algorithm SHA256).Hash.ToLowerInvariant()',
+    '    if ($actualHash -ne $ExpectedSha256) {',
+    '        Write-Log "TOCTOU SHA-256 mismatch before NSIS launch. Aborting."',
+    '        exit 2',
+    '    }',
+    '}',
     '',
     '# 3. Run NSIS silent in-place upgrade with retry (absorbs transient AV/file lock)',
     '$exitCode = -1',
@@ -428,7 +510,7 @@ function buildWindowsNsisUpdateScript({ pid, installerExe, targetExe, workDir })
  * Extract Markdown file paths passed via Windows Explorer Open-With / double-click argv.
  */
 function extractMarkdownFileArgs(argv, isPackaged) {
-  const startIdx = isPackaged ? 1 : 1;
+  const startIdx = isPackaged ? 1 : 2;
   const list = Array.isArray(argv) ? argv.slice(startIdx) : [];
   const results = [];
   for (const rawArg of list) {
@@ -471,7 +553,10 @@ function sanitizeSettingsForRenderer(settings, { currentVersion, platform, canSe
 module.exports = {
   DEFAULT_GITHUB_REPO,
   MIN_INSTALLER_BYTES,
+  MAX_INSTALLER_BYTES,
   UTF8_BOM,
+  isUncPath,
+  sanitizeFilename,
   validateRepoSlug,
   parseSemver,
   isNewerVersion,
@@ -479,6 +564,8 @@ module.exports = {
   parseSha256ForAsset,
   verifyPeMagicHeader,
   isAllowedExternalUrl,
+  isAllowedGithubDownloadUrl,
+  canonicalizeSafeDocumentLink,
   isSafeDocumentLink,
   formatErrorChain,
   escapePsSingleQuoted,

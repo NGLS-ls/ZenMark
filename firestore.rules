@@ -7,17 +7,13 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Phase 3: Hardened Global Primitives
+    // Hardened Global Primitives
     function isSignedIn() {
       return request.auth != null;
     }
 
     function isVerifiedUser() {
       return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
-    function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
     }
 
     function isVerifiedOwner(userId) {
@@ -32,6 +28,39 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidHexColor(val) {
+      return val is string && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidTag(val) {
+      return val is string && val.size() >= 1 && val.size() <= 32;
+    }
+
+    function isValidTagList(tags) {
+      return tags is list
+        && tags.size() <= 10
+        && (tags.size() <= 0 || isValidTag(tags[0]))
+        && (tags.size() <= 1 || isValidTag(tags[1]))
+        && (tags.size() <= 2 || isValidTag(tags[2]))
+        && (tags.size() <= 3 || isValidTag(tags[3]))
+        && (tags.size() <= 4 || isValidTag(tags[4]))
+        && (tags.size() <= 5 || isValidTag(tags[5]))
+        && (tags.size() <= 6 || isValidTag(tags[6]))
+        && (tags.size() <= 7 || isValidTag(tags[7]))
+        && (tags.size() <= 8 || isValidTag(tags[8]))
+        && (tags.size() <= 9 || isValidTag(tags[9]));
+    }
+
+    function isValidShortcutMap(shortcuts) {
+      return shortcuts is map
+        && shortcuts.keys().size() <= 16
+        && shortcuts.keys().hasOnly([
+          'bold', 'italic', 'strikethrough', 'inlineCode', 'codeBlock',
+          'link', 'save', 'newDoc', 'toggleSidebar', 'toggleFocus',
+          'findReplace', 'exportMd', 'openDiagram'
+        ]);
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -40,7 +69,7 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // Pillar 2 & 5: Validation Blueprint for MarkdownDocument
+    // Validation Blueprint for MarkdownDocument (<= 300,000 chars keeps CJK UTF-8 safely under 1 MiB)
     function isValidDocument(data, userId, docId) {
       return data.keys().hasAll([
           'id', 'ownerId', 'title', 'content', 'folder', 'pinned', 'tags', 'createdAt', 'updatedAt'
@@ -54,24 +83,23 @@ service cloud.firestore {
         && data.ownerId == userId
         && data.ownerId == request.auth.uid
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.content is string && data.content.size() <= 500000
+        && data.content is string && data.content.size() <= 300000
         && data.folder is string && data.folder.size() >= 1 && data.folder.size() <= 48
         && data.pinned is bool
-        && data.tags is list && data.tags.size() <= 10
-        && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() >= 1 && data.tags[0].size() <= 32))
+        && isValidTagList(data.tags)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    // Pillar 2: Validation Blueprint for WorkspacePreferences
+    // Validation Blueprint for WorkspacePreferences
     function isValidCustomTheme(theme) {
       return theme is map
         && theme.keys().hasAll(['bg', 'surface', 'text', 'accent'])
         && theme.keys().hasOnly(['bg', 'surface', 'text', 'accent'])
-        && theme.bg is string && theme.bg.size() >= 4 && theme.bg.size() <= 16
-        && theme.surface is string && theme.surface.size() >= 4 && theme.surface.size() <= 16
-        && theme.text is string && theme.text.size() >= 4 && theme.text.size() <= 16
-        && theme.accent is string && theme.accent.size() >= 4 && theme.accent.size() <= 16;
+        && isValidHexColor(theme.bg)
+        && isValidHexColor(theme.surface)
+        && isValidHexColor(theme.text)
+        && isValidHexColor(theme.accent);
     }
 
     function isValidPreferences(data, userId) {
@@ -94,20 +122,19 @@ service cloud.firestore {
         && data.lineHeight is number && data.lineHeight >= 1.2 && data.lineHeight <= 2.2
         && data.editorFont is string && (data.editorFont == 'mono' || data.editorFont == 'sans' || data.editorFont == 'serif')
         && data.previewWidth is number && data.previewWidth >= 600 && data.previewWidth <= 1200
-        && data.shortcuts is map && data.shortcuts.keys().size() <= 20
+        && isValidShortcutMap(data.shortcuts)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     // Collection: /users/{userId}/documents/{docId}
     match /users/{userId}/documents/{docId} {
-      // Pillar 3 & 8: Explicit owner + resource.data validation (allow checking non-existent own doc)
       allow get: if isValidId(userId) && isValidDocId(docId)
-        && isOwner(userId)
+        && isVerifiedOwner(userId)
         && (resource == null || resource.data.ownerId == request.auth.uid);
 
       allow list: if isValidId(userId)
-        && isOwner(userId)
+        && isVerifiedOwner(userId)
         && resource.data.ownerId == request.auth.uid;
 
       allow create: if isVerifiedOwner(userId)
@@ -117,7 +144,6 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      // Action-Based Update Pattern with Validation Helper First & Immutability Guards
       allow update: if isVerifiedOwner(userId)
         && isValidId(userId)
         && isValidDocId(docId)
@@ -127,16 +153,9 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          // Action: Edit content / title / folder / tags
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'folder', 'tags', 'updatedAt'])
-          ||
-          // Action: Toggle pin status
-          incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt'])
-          ||
-          // Action: Full document sync (all mutable fields)
-          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'folder', 'pinned', 'tags', 'updatedAt'])
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'content', 'folder', 'pinned', 'tags', 'updatedAt'
+        ]);
 
       allow delete: if isVerifiedOwner(userId)
         && isValidId(userId)
@@ -148,7 +167,7 @@ service cloud.firestore {
     match /users/{userId}/preferences/{prefId} {
       allow get: if isValidId(userId)
         && prefId == 'workspace'
-        && isOwner(userId)
+        && isVerifiedOwner(userId)
         && (resource == null || resource.data.ownerId == request.auth.uid);
 
       allow create: if isVerifiedOwner(userId)
@@ -166,20 +185,10 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          // Action: Update theme / typography
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'themeId', 'colorMode', 'customTheme', 'fontSize', 'lineHeight', 'editorFont', 'previewWidth', 'updatedAt'
-          ])
-          ||
-          // Action: Update shortcuts
-          incoming().diff(existing()).affectedKeys().hasOnly(['shortcuts', 'updatedAt'])
-          ||
-          // Action: Sync all workspace preferences
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'themeId', 'colorMode', 'customTheme', 'fontSize', 'lineHeight', 'editorFont', 'previewWidth', 'shortcuts', 'updatedAt'
-          ])
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'themeId', 'colorMode', 'customTheme', 'fontSize', 'lineHeight',
+          'editorFont', 'previewWidth', 'shortcuts', 'updatedAt'
+        ]);
 
       allow delete: if isVerifiedOwner(userId)
         && isValidId(userId)

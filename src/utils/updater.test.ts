@@ -19,26 +19,35 @@ const electronCore = require('../../electron/updaterCore.cjs') as {
   validateRepoSlug: (raw: string) => string;
   parseSemver: (raw: string) => { major: number; minor: number; patch: number; prerelease: string | null } | null;
   isNewerVersion: (cur: string, cand: string) => boolean;
-  selectReleaseAssets: (assets: Array<{ name: string }>, platform: string) => {
+  selectReleaseAssets: (
+    assets: Array<{ name: string }>,
+    platform: string,
+    options?: { isPortable?: boolean }
+  ) => {
     primaryAsset: { name: string } | null;
     checksumAsset: { name: string } | null;
   };
   parseSha256ForAsset: (content: string, assetName: string) => string | null;
   verifyPeMagicHeader: (buf: Buffer) => boolean;
   isAllowedExternalUrl: (rawUrl: string) => boolean;
+  isAllowedGithubDownloadUrl: (rawUrl: string) => boolean;
+  isUncPath: (rawPath: string) => boolean;
+  sanitizeFilename: (rawName: string, fallback?: string) => string;
   formatErrorChain: (err: unknown) => string;
-  buildWindowsPsLauncherArgs: (psExe: string, scriptPath: string) => string[];
+  buildWindowsPsLauncherArgs: (psExe: string) => string[];
   buildWindowsSwapScript: (opts: {
     pid: number;
     targetExe: string;
     stagedExe: string;
     workDir: string;
+    expectedSha256?: string;
   }) => Buffer;
   buildWindowsNsisUpdateScript: (opts: {
     pid: number;
     installerExe: string;
     targetExe: string;
     workDir: string;
+    expectedSha256?: string;
   }) => Buffer;
   extractMarkdownFileArgs: (argv: string[], isPackaged: boolean) => string[];
   sanitizeSettingsForRenderer: (
@@ -139,12 +148,14 @@ test('isAllowedExternalUrl strictly permits only https://github.com/ URLs', () =
   }
 });
 
-test('buildWindowsSwapScript emits UTF-8 BOM, escapes single quotes and Chinese paths, and includes .bak rollback', () => {
+test('buildWindowsSwapScript emits UTF-8 BOM, escapes single quotes and Chinese paths, and includes atomic Move-Item + TOCTOU hash + .bak rollback', () => {
+  const sampleHash = 'a'.repeat(64);
   const scriptBuf = electronCore.buildWindowsSwapScript({
     pid: 4242,
     targetExe: "D:\\O'Brien\\我的软件\\墨简\\MoJian-Markdown-Portable-1.0.0.exe",
     stagedExe: "D:\\O'Brien\\我的软件\\墨简\\MoJian-Markdown.data\\updates\\MoJian-Markdown-Portable-1.1.0.exe",
     workDir: "D:\\O'Brien\\我的软件\\墨简",
+    expectedSha256: sampleHash,
   });
 
   // Must start with UTF-8 BOM [0xEF, 0xBB, 0xBF]
@@ -154,34 +165,61 @@ test('buildWindowsSwapScript emits UTF-8 BOM, escapes single quotes and Chinese 
   assert.match(text, /\$OldPid = 4242/);
   assert.match(text, /D:\\O''Brien\\我的软件\\墨简\\MoJian-Markdown-Portable-1\.0\.0\.exe/);
   assert.match(text, /\.bak'/);
-  assert.match(text, /Copy-Item -LiteralPath \$TargetExe -Destination \$BackupExe -Force/);
-  assert.match(text, /Copy-Item -LiteralPath \$BackupExe -Destination \$TargetExe -Force/);
+  assert.match(text, /Get-FileHash -LiteralPath \$StagedExe -Algorithm SHA256/);
+  assert.match(text, /Move-Item -LiteralPath \$TargetExe -Destination \$BackupExe -Force/);
+  assert.match(text, /Move-Item -LiteralPath \$BackupExe -Destination \$TargetExe -Force/);
   assert.match(text, /Start-Process -FilePath \$TargetExe -WorkingDirectory \$WorkDir/);
 });
 
-test('buildWindowsNsisUpdateScript and extractMarkdownFileArgs handle NSIS silent upgrade and .md file associations', () => {
+test('buildWindowsNsisUpdateScript and extractMarkdownFileArgs handle NSIS silent upgrade, EncodedCommand launcher, and .md file associations', () => {
+  const sampleHash = 'b'.repeat(64);
   const nsisBuf = electronCore.buildWindowsNsisUpdateScript({
     pid: 8888,
     installerExe: "C:\\Users\\O'Brien\\AppData\\Local\\MoJian\\updates\\MoJian-Markdown-Setup-1.2.0.exe",
     targetExe: "C:\\Users\\O'Brien\\AppData\\Local\\Programs\\MoJian-Markdown\\MoJian-Markdown.exe",
     workDir: "C:\\Users\\O'Brien\\AppData\\Local\\Programs\\MoJian-Markdown",
+    expectedSha256: sampleHash,
   });
   assert.deepEqual(nsisBuf.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
   const nsisText = nsisBuf.subarray(3).toString('utf8');
   assert.match(nsisText, /\$OldPid = 8888/);
+  assert.match(nsisText, /Get-FileHash -LiteralPath \$InstallerExe -Algorithm SHA256/);
   assert.match(nsisText, /ArgumentList '\/S' -Wait -PassThru/);
   assert.match(nsisText, /\$TargetProcName = 'MoJian-Markdown'/);
   assert.match(nsisText, /apply-update\.log/);
   assert.match(nsisText, /O''Brien/);
 
   const launcherArgs = electronCore.buildWindowsPsLauncherArgs(
-    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-    "C:\\Users\\O'Brien\\墨简\\apply-update.ps1"
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
   );
   assert.equal(launcherArgs[0], '/d');
   assert.equal(launcherArgs[1], '/s');
   assert.equal(launcherArgs[2], '/c');
-  assert.match(launcherArgs[3], /^"start "" \/min ".*powershell\.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ".*apply-update\.ps1""$/);
+  assert.match(
+    launcherArgs[3],
+    /^"start "" \/min "C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand [A-Za-z0-9+/=]+"$/
+  );
+
+  // Portable runtime prefers portable exe when both exist
+  const bothAssets = [
+    { name: 'MoJian-Markdown-Setup-1.2.0.exe' },
+    { name: 'MoJian-Markdown-Portable-1.2.0.exe' },
+  ];
+  assert.equal(
+    electronCore.selectReleaseAssets(bothAssets, 'windows', { isPortable: true }).primaryAsset?.name,
+    'MoJian-Markdown-Portable-1.2.0.exe'
+  );
+  assert.equal(
+    electronCore.selectReleaseAssets(bothAssets, 'windows', { isPortable: false }).primaryAsset?.name,
+    'MoJian-Markdown-Setup-1.2.0.exe'
+  );
+
+  // Download allowlist, UNC rejection, and filename sanitization
+  assert.equal(electronCore.isAllowedGithubDownloadUrl('https://objects.githubusercontent.com/a/b.exe'), true);
+  assert.equal(electronCore.isAllowedGithubDownloadUrl('https://evil.com/b.exe'), false);
+  assert.equal(electronCore.isUncPath('\\\\evil-server\\share\\file.md'), true);
+  assert.equal(electronCore.isUncPath('D:\\notes\\a.md'), false);
+  assert.equal(electronCore.sanitizeFilename('../../evil:file*.md'), 'evil_file_.md');
 
   const extracted = electronCore.extractMarkdownFileArgs(
     [

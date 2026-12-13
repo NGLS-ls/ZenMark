@@ -43,6 +43,14 @@ test('extractUrlAtOffset detects plain-text URLs at cursor position and strips t
     'https://www.example.com/guide'
   );
   assert.equal(extractUrlAtOffset(line, 1), null);
+
+  // Balanced parentheses inside Wikipedia-style URLs preserved, unbalanced outer ) stripped
+  const wikiLine = '参见 (https://en.wikipedia.org/wiki/Markdown_(markup_language)) 说明';
+  const wikiIdx = wikiLine.indexOf('https://');
+  assert.equal(
+    extractUrlAtOffset(wikiLine, wikiIdx + 12),
+    'https://en.wikipedia.org/wiki/Markdown_(markup_language)'
+  );
 });
 
 test('isValidImageSrc accepts Base64 raster images, http/https URLs, and relative paths while rejecting unsafe schemes', () => {
@@ -53,6 +61,8 @@ test('isValidImageSrc accepts Base64 raster images, http/https URLs, and relativ
   assert.equal(isValidImageSrc('./assets/shot.png'), true);
 
   assert.equal(isValidImageSrc('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), false);
+  assert.equal(isValidImageSrc('data:image/png;base64,abc def'), false);
+  assert.equal(isValidImageSrc('//evil.com/pixel.svg'), false);
   assert.equal(isValidImageSrc('javascript:alert(1)'), false);
   assert.equal(isValidImageSrc('file:///C:/test.png'), false);
   assert.equal(isValidImageSrc(''), false);

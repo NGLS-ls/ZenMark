@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Node, mergeAttributes } from '@tiptap/core';
 import {
   NodeViewContent,
@@ -13,13 +13,39 @@ import {
   parseMermaidToCanvas,
   renderCanvasToSvg,
 } from '../../utils/diagramCanvasModel';
+import { sanitizeSvgHtml } from '../../utils/sanitizeHtml';
 
 let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
-function loadMermaid() {
+let mermaidRenderQueue: Promise<void> = Promise.resolve();
+export function loadMermaid() {
   if (!mermaidModulePromise) {
     mermaidModulePromise = import('mermaid');
   }
   return mermaidModulePromise;
+}
+
+// Shared single MutationObserver for dark-mode changes across all diagrams
+const darkListeners = new Set<(isDark: boolean) => void>();
+let sharedDarkObserver: MutationObserver | null = null;
+function subscribeDarkMode(cb: (isDark: boolean) => void): () => void {
+  darkListeners.add(cb);
+  if (!sharedDarkObserver && typeof document !== 'undefined') {
+    sharedDarkObserver = new MutationObserver(() => {
+      const dark = document.documentElement.classList.contains('dark');
+      darkListeners.forEach((fn) => fn(dark));
+    });
+    sharedDarkObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+    });
+  }
+  return () => {
+    darkListeners.delete(cb);
+    if (darkListeners.size === 0 && sharedDarkObserver) {
+      sharedDarkObserver.disconnect();
+      sharedDarkObserver = null;
+    }
+  };
 }
 
 const LANGUAGES = [
@@ -46,13 +72,29 @@ export const CodeBlockNodeView: React.FC<NodeViewProps> = ({
   deleteNode,
 }) => {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const language = String(node.attrs.language || 'typescript');
+  const languageOptions = useMemo(
+    () => (LANGUAGES.includes(language) ? LANGUAGES : [language, ...LANGUAGES]),
+    [language]
+  );
 
-  const handleCopy = () => {
-    if (!navigator.clipboard) return;
-    void navigator.clipboard.writeText(node.textContent);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    if (!navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(node.textContent);
+      setCopied(true);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      setCopied(false);
+    }
   };
 
   return (
@@ -68,12 +110,12 @@ export const CodeBlockNodeView: React.FC<NodeViewProps> = ({
       >
         <select
           aria-label="代码块编程语言"
-          value={LANGUAGES.includes(language) ? language : 'plaintext'}
+          value={language}
           onChange={(e) => updateAttributes({ language: e.target.value })}
           className="bg-transparent font-mono text-xs outline-none cursor-pointer"
           style={{ color: 'var(--md-text)' }}
         >
-          {LANGUAGES.map((lang) => (
+          {languageOptions.map((lang) => (
             <option
               key={lang}
               value={lang}
@@ -87,7 +129,7 @@ export const CodeBlockNodeView: React.FC<NodeViewProps> = ({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={handleCopy}
+            onClick={() => void handleCopy()}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] cursor-pointer hover:opacity-80"
             style={{
               backgroundColor: 'var(--md-bg)',
@@ -143,14 +185,8 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : false
   );
 
-  // Observe html.dark changes so diagrams automatically re-theme
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      setIsDark(document.documentElement.classList.contains('dark'));
-    });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
-    return () => observer.disconnect();
-  }, []);
+  // Subscribe to shared html.dark observer so diagrams automatically re-theme
+  useEffect(() => subscribeDarkMode(setIsDark), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -162,33 +198,39 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
       const parsed = parseMermaidToCanvas(code);
       if (parsed && parsed.nodes.length > 0) {
         const idPrefix = `mojian-live-canvas-${++inlineMermaidSeq}`;
-        setSvg(renderCanvasToSvg(parsed, { isDark, idPrefix }));
+        setSvg(sanitizeSvgHtml(renderCanvasToSvg(parsed, { isDark, idPrefix })));
         setError('');
         return;
       }
     }
 
     const render = async () => {
-      try {
-        const { default: mermaid } = await loadMermaid();
+      // Serialize mermaid.initialize + mermaid.render across concurrent diagrams
+      const task = mermaidRenderQueue.then(async () => {
         if (cancelled) return;
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: isDark ? 'dark' : 'neutral',
-          securityLevel: 'strict',
-          fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
-        });
-        const id = `mojian-live-mermaid-${++inlineMermaidSeq}`;
-        const result = await mermaid.render(id, code.trim());
-        if (!cancelled) {
-          setSvg(result.svg);
-          setError('');
+        try {
+          const { default: mermaid } = await loadMermaid();
+          if (cancelled) return;
+          mermaid.initialize({
+            startOnLoad: false,
+            theme: isDark ? 'dark' : 'neutral',
+            securityLevel: 'strict',
+            fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
+          });
+          const id = `mojian-live-mermaid-${++inlineMermaidSeq}`;
+          const result = await mermaid.render(id, code.trim());
+          if (!cancelled) {
+            setSvg(sanitizeSvgHtml(result.svg));
+            setError('');
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setError(err instanceof Error ? err.message : '图表渲染失败');
+          }
         }
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : '图表渲染失败');
-        }
-      }
+      });
+      mermaidRenderQueue = task.catch(() => {});
+      await task;
     };
 
     void render();
@@ -337,16 +379,21 @@ const MathNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, deleteN
     setDraft(tex);
   }, [tex]);
 
-  let renderedHtml = '';
-  try {
-    renderedHtml = katex.renderToString((editing ? draft : tex).trim() || '\\text{公式}', {
-      displayMode: true,
-      throwOnError: false,
-      strict: 'ignore',
-    });
-  } catch {
-    renderedHtml = `<code>${tex}</code>`;
-  }
+  const rendered = useMemo(() => {
+    const expr = (editing ? draft : tex).trim() || '\\text{公式}';
+    try {
+      return {
+        html: katex.renderToString(expr, {
+          displayMode: true,
+          throwOnError: false,
+          strict: 'ignore',
+        }),
+        fallback: null as string | null,
+      };
+    } catch {
+      return { html: '', fallback: expr };
+    }
+  }, [editing, draft, tex]);
 
   return (
     <NodeViewWrapper
@@ -403,8 +450,13 @@ const MathNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, deleteN
           <div
             className="p-3 rounded-lg text-center overflow-x-auto"
             style={{ backgroundColor: 'var(--md-bg)' }}
-            dangerouslySetInnerHTML={{ __html: renderedHtml }}
-          />
+          >
+            {rendered.fallback !== null ? (
+              <code>{rendered.fallback}</code>
+            ) : (
+              <div dangerouslySetInnerHTML={{ __html: rendered.html }} />
+            )}
+          </div>
         </div>
       ) : (
         <div
@@ -416,8 +468,13 @@ const MathNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, deleteN
           }}
           title="点击编辑数学公式"
           className="px-4 py-3.5 text-center overflow-x-auto cursor-pointer hover:opacity-85 transition-opacity"
-          dangerouslySetInnerHTML={{ __html: renderedHtml }}
-        />
+        >
+          {rendered.fallback !== null ? (
+            <code>{rendered.fallback}</code>
+          ) : (
+            <div dangerouslySetInnerHTML={{ __html: rendered.html }} />
+          )}
+        </div>
       )}
     </NodeViewWrapper>
   );
@@ -473,16 +530,21 @@ const InlineMathNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes })
     setDraft(tex);
   }, [tex]);
 
-  let renderedHtml = '';
-  try {
-    renderedHtml = katex.renderToString(tex.trim() || 'x', {
-      displayMode: false,
-      throwOnError: false,
-      strict: 'ignore',
-    });
-  } catch {
-    renderedHtml = `<code>${tex}</code>`;
-  }
+  const rendered = useMemo(() => {
+    const expr = tex.trim() || 'x';
+    try {
+      return {
+        html: katex.renderToString(expr, {
+          displayMode: false,
+          throwOnError: false,
+          strict: 'ignore',
+        }),
+        fallback: null as string | null,
+      };
+    } catch {
+      return { html: '', fallback: expr };
+    }
+  }, [tex]);
 
   return (
     <NodeViewWrapper as="span" className="inline-block align-baseline mx-0.5" contentEditable={false}>
@@ -526,8 +588,13 @@ const InlineMathNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes })
           title="点击编辑行内公式"
           className="px-1 py-0.5 rounded cursor-pointer hover:opacity-80 transition-opacity"
           style={{ backgroundColor: 'var(--md-surface)' }}
-          dangerouslySetInnerHTML={{ __html: renderedHtml }}
-        />
+        >
+          {rendered.fallback !== null ? (
+            <code>{rendered.fallback}</code>
+          ) : (
+            <span dangerouslySetInnerHTML={{ __html: rendered.html }} />
+          )}
+        </span>
       )}
     </NodeViewWrapper>
   );

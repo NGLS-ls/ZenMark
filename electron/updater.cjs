@@ -2,16 +2,18 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { app, net, shell } = require('electron');
+const { app, net, shell, safeStorage } = require('electron');
 const {
   DEFAULT_GITHUB_REPO,
   MIN_INSTALLER_BYTES,
+  MAX_INSTALLER_BYTES,
   validateRepoSlug,
   isNewerVersion,
   selectReleaseAssets,
   parseSha256ForAsset,
   verifyPeMagicHeader,
   isAllowedExternalUrl,
+  isAllowedGithubDownloadUrl,
   formatErrorChain,
   buildWindowsPsLauncherArgs,
   buildWindowsSwapScript,
@@ -20,6 +22,25 @@ const {
 } = require('./updaterCore.cjs');
 
 let updateInProgress = false;
+const STREAM_CHUNK_TIMEOUT_MS = 30_000;
+
+function getCurrentPlatform() {
+  return process.platform === 'win32' ? 'windows' : process.platform;
+}
+
+function cleanupStaleBackups() {
+  try {
+    const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
+    if (portableExe) {
+      const bakPath = `${portableExe}.bak`;
+      if (fs.existsSync(bakPath)) {
+        fs.unlinkSync(bakPath);
+      }
+    }
+  } catch {
+    // Ignore cleanup errors on startup
+  }
+}
 
 function getCurrentVersion() {
   try {
@@ -74,8 +95,23 @@ function readRawSettings() {
         repo = DEFAULT_GITHUB_REPO;
       }
     }
-    const github_token =
-      parsed && typeof parsed.github_token === 'string' ? parsed.github_token.trim() : '';
+    let github_token = '';
+    if (
+      parsed &&
+      typeof parsed.github_token_enc === 'string' &&
+      parsed.github_token_enc.trim() &&
+      safeStorage?.isEncryptionAvailable?.()
+    ) {
+      try {
+        github_token = safeStorage
+          .decryptString(Buffer.from(parsed.github_token_enc, 'base64'))
+          .trim();
+      } catch {
+        github_token = '';
+      }
+    } else if (parsed && typeof parsed.github_token === 'string') {
+      github_token = parsed.github_token.trim();
+    }
     return { repo, github_token };
   } catch {
     return { repo: DEFAULT_GITHUB_REPO, github_token: '' };
@@ -85,8 +121,17 @@ function readRawSettings() {
 function writeRawSettings(nextSettings) {
   const { dataDir, settingsPath } = getPortablePaths();
   fs.mkdirSync(dataDir, { recursive: true });
+  const toPersist = { repo: nextSettings.repo };
+  const token = typeof nextSettings.github_token === 'string' ? nextSettings.github_token.trim() : '';
+  if (token) {
+    if (safeStorage?.isEncryptionAvailable?.()) {
+      toPersist.github_token_enc = safeStorage.encryptString(token).toString('base64');
+    } else {
+      toPersist.github_token = token;
+    }
+  }
   const tmpPath = `${settingsPath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(nextSettings, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, JSON.stringify(toPersist, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, settingsPath);
 }
 
@@ -94,7 +139,7 @@ function getUpdaterSettings() {
   const raw = readRawSettings();
   return sanitizeSettingsForRenderer(raw, {
     currentVersion: getCurrentVersion(),
-    platform: process.platform === 'win32' ? 'windows' : process.platform,
+    platform: getCurrentPlatform(),
     canSelfUpdate: process.platform === 'win32',
   });
 }
@@ -181,6 +226,8 @@ async function checkAppUpdate() {
   const token = raw.github_token;
   const hasToken = Boolean(token);
   const currentVersion = getCurrentVersion();
+  const currentPlatform = getCurrentPlatform();
+  const { portableExeFile } = getPortablePaths();
 
   const { status, release, emptyPublicRepo, headers } = await fetchLatestRelease(repo, token);
 
@@ -194,7 +241,7 @@ async function checkAppUpdate() {
         auth_required: true,
         has_token: hasToken,
         repo,
-        platform: 'windows',
+        platform: currentPlatform,
         can_self_update: process.platform === 'win32',
         release_title: null,
         release_notes: null,
@@ -221,7 +268,7 @@ async function checkAppUpdate() {
         auth_required: !isRateLimit,
         has_token: hasToken,
         repo,
-        platform: 'windows',
+        platform: currentPlatform,
         can_self_update: process.platform === 'win32',
         release_title: null,
         release_notes: null,
@@ -247,7 +294,7 @@ async function checkAppUpdate() {
       auth_required: !hasToken && !emptyPublicRepo,
       has_token: hasToken,
       repo,
-      platform: 'windows',
+      platform: currentPlatform,
       can_self_update: process.platform === 'win32',
       release_title: null,
       release_notes: null,
@@ -270,7 +317,9 @@ async function checkAppUpdate() {
   const tagName = String(release.tag_name || '').trim();
   const latestVersion = tagName.replace(/^[vV]/, '');
   const hasUpdate = isNewerVersion(currentVersion, tagName);
-  const { primaryAsset, checksumAsset } = selectReleaseAssets(release.assets, 'windows');
+  const { primaryAsset, checksumAsset } = selectReleaseAssets(release.assets, 'windows', {
+    isPortable: Boolean(portableExeFile),
+  });
 
   return {
     current_version: currentVersion,
@@ -280,7 +329,7 @@ async function checkAppUpdate() {
     auth_required: false,
     has_token: hasToken,
     repo,
-    platform: 'windows',
+    platform: currentPlatform,
     can_self_update: process.platform === 'win32',
     release_title: release.name || tagName || null,
     release_notes: release.body || null,
@@ -294,7 +343,7 @@ async function checkAppUpdate() {
     checksum_api_url: checksumAsset?.url || null,
     detail: hasUpdate
       ? primaryAsset
-        ? `发现新版本 v${latestVersion}，支持自动校验并热替换升级。`
+        ? `发现新版本 v${latestVersion}，支持自动校验并自动安装升级。`
         : `发现新版本 v${latestVersion}，但当前 Release 未附带 Windows .exe 安装包，请前往 Release 页面查看。`
       : `当前 v${currentVersion} 已是最新版本。`,
   };
@@ -315,6 +364,7 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
   };
 
   let partPath = '';
+  let willRestart = false;
   try {
     emitProgress({
       stage: 'checking',
@@ -332,13 +382,26 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
       throw new Error(`当前 v${check.current_version} 已是最新版本，无需升级。`);
     }
     if (!check.download_url || !check.asset_name) {
-      throw new Error('最新 Release 未包含可下载的 Windows 便携版 .exe 文件。');
+      throw new Error('最新 Release 未包含可下载的 Windows 安装包文件。');
+    }
+    if (!check.checksum_url && !check.checksum_api_url) {
+      throw new Error('安全策略拦截：当前 Release 缺少 SHA256SUMS.txt 校验文件，已中止自动更新。');
     }
 
     const { portableExeFile, updatesDir } = getPortablePaths();
-    fs.mkdirSync(updatesDir, { recursive: true });
-
     const safeAssetName = path.basename(check.asset_name);
+    const isPortableRuntime = Boolean(portableExeFile);
+    const assetIsNsis = /setup|installer/i.test(safeAssetName);
+    const assetIsPortable = /portable/i.test(safeAssetName);
+
+    if (isPortableRuntime && assetIsNsis && !assetIsPortable) {
+      throw new Error('当前为便携版运行环境，但最新版本仅提供安装版程序，请前往 Release 页面手动下载安装。');
+    }
+    if (!isPortableRuntime && assetIsPortable && !assetIsNsis) {
+      throw new Error('当前为安装版运行环境，但最新版本仅提供便携版程序，请前往 Release 页面手动下载。');
+    }
+
+    fs.mkdirSync(updatesDir, { recursive: true });
     const stagedExePath = path.join(updatesDir, safeAssetName);
     partPath = `${stagedExePath}.part`;
 
@@ -348,6 +411,9 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
 
     const useApiAsset = Boolean(token && check.api_asset_url);
     const downloadEndpoint = useApiAsset ? check.api_asset_url : check.download_url;
+    if (!isAllowedGithubDownloadUrl(downloadEndpoint)) {
+      throw new Error('安全策略拦截：安装包下载地址不在受信任的 GitHub 域名白名单内。');
+    }
     const downloadHeaders = useApiAsset
       ? buildGithubHeaders(token, 'application/octet-stream')
       : { 'User-Agent': `MoJian-Markdown/${getCurrentVersion()}` };
@@ -373,29 +439,68 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
 
     const totalBytes =
       Number(resp.headers.get('content-length')) || check.asset_size || 0;
+    if (totalBytes > MAX_INSTALLER_BYTES) {
+      throw new Error('安装包声明体积超过安全上限（500 MB），已中止更新。');
+    }
+
     const hasher = crypto.createHash('sha256');
     const writeStream = fs.createWriteStream(partPath);
+    let streamError = null;
+    writeStream.on('error', (err) => {
+      streamError = err;
+    });
     const reader = resp.body.getReader();
 
     let downloadedBytes = 0;
     let lastEmitAt = 0;
-    let headerChunk = null;
+    const headerBytes = [];
+
+    const readNextChunkWithTimeout = async () => {
+      let timer;
+      try {
+        return await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`下载流空闲超时 (${STREAM_CHUNK_TIMEOUT_MS}ms)`)),
+              STREAM_CHUNK_TIMEOUT_MS
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        if (streamError) throw streamError;
+        const { done, value } = await readNextChunkWithTimeout();
         if (done) break;
         const buf = Buffer.from(value);
-        if (!headerChunk) {
-          headerChunk = buf.subarray(0, 2);
+        if (headerBytes.length < 2) {
+          for (let i = 0; i < buf.length && headerBytes.length < 2; i++) {
+            headerBytes.push(buf[i]);
+          }
         }
         hasher.update(buf);
         downloadedBytes += buf.length;
+        if (downloadedBytes > MAX_INSTALLER_BYTES) {
+          throw new Error('下载文件体积超过安全上限（500 MB），已中止更新。');
+        }
 
         if (!writeStream.write(buf)) {
           await new Promise((resolve, reject) => {
-            writeStream.once('drain', resolve);
-            writeStream.once('error', reject);
+            const onDrain = () => {
+              writeStream.removeListener('error', onErr);
+              resolve();
+            };
+            const onErr = (err) => {
+              writeStream.removeListener('drain', onDrain);
+              reject(err);
+            };
+            writeStream.once('drain', onDrain);
+            writeStream.once('error', onErr);
           });
         }
 
@@ -415,10 +520,16 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
         }
       }
 
+      if (streamError) throw streamError;
       await new Promise((resolve, reject) => {
         writeStream.end((err) => (err ? reject(err) : resolve()));
       });
     } catch (err) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore reader cancel errors
+      }
       writeStream.destroy();
       throw err;
     }
@@ -439,38 +550,39 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
     }
 
     // Gate 2: PE magic header "MZ"
-    if (!verifyPeMagicHeader(headerChunk)) {
+    if (!verifyPeMagicHeader(Buffer.from(headerBytes))) {
       throw new Error('安装包文件头校验失败（非有效 Windows PE 可执行文件），已中止更新。');
     }
 
-    // Gate 3: SHA-256 verification against SHA256SUMS.txt
+    // Gate 3: Mandatory SHA-256 verification against SHA256SUMS.txt
     const actualSha256 = hasher.digest('hex').toLowerCase();
-    if (check.checksum_url || check.checksum_api_url) {
-      const useApiChecksum = Boolean(token && check.checksum_api_url);
-      const checksumEndpoint = useApiChecksum ? check.checksum_api_url : check.checksum_url;
-      const checksumHeaders = useApiChecksum
-        ? buildGithubHeaders(token, 'application/octet-stream')
-        : { 'User-Agent': `MoJian-Markdown/${getCurrentVersion()}` };
+    const useApiChecksum = Boolean(token && check.checksum_api_url);
+    const checksumEndpoint = useApiChecksum ? check.checksum_api_url : check.checksum_url;
+    if (!isAllowedGithubDownloadUrl(checksumEndpoint)) {
+      throw new Error('安全策略拦截：校验文件下载地址不在受信任的 GitHub 域名白名单内。');
+    }
+    const checksumHeaders = useApiChecksum
+      ? buildGithubHeaders(token, 'application/octet-stream')
+      : { 'User-Agent': `MoJian-Markdown/${getCurrentVersion()}` };
 
-      const sumResp = await fetchWithRetry(
-        checksumEndpoint,
-        { method: 'GET', headers: checksumHeaders, redirect: 'follow' },
-        '拉取 SHA256SUMS.txt 校验文件失败',
-        20000
+    const sumResp = await fetchWithRetry(
+      checksumEndpoint,
+      { method: 'GET', headers: checksumHeaders, redirect: 'follow' },
+      '拉取 SHA256SUMS.txt 校验文件失败',
+      20000
+    );
+    if (!sumResp.ok) {
+      throw new Error(`拉取 SHA256SUMS.txt 失败，HTTP 状态码 ${sumResp.status}`);
+    }
+    const sumText = await sumResp.text();
+    const expectedSha256 = parseSha256ForAsset(sumText, safeAssetName);
+    if (!expectedSha256) {
+      throw new Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 对应的校验指纹，已中止更新。`);
+    }
+    if (expectedSha256 !== actualSha256) {
+      throw new Error(
+        `SHA-256 指纹不匹配（期望 ${expectedSha256.slice(0, 12)}...，实际 ${actualSha256.slice(0, 12)}...），已删除损坏文件。`
       );
-      if (!sumResp.ok) {
-        throw new Error(`拉取 SHA256SUMS.txt 失败，HTTP 状态码 ${sumResp.status}`);
-      }
-      const sumText = await sumResp.text();
-      const expectedSha256 = parseSha256ForAsset(sumText, safeAssetName);
-      if (!expectedSha256) {
-        throw new Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 对应的校验指纹，已中止更新。`);
-      }
-      if (expectedSha256 !== actualSha256) {
-        throw new Error(
-          `SHA-256 指纹不匹配（期望 ${expectedSha256.slice(0, 12)}...，实际 ${actualSha256.slice(0, 12)}...），已删除损坏文件。`
-        );
-      }
     }
 
     // Promote verified .part to staged exe
@@ -512,7 +624,7 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
       message: '校验通过，正在准备安装更新并自动重启...',
     });
 
-    const isNsisInstaller = /setup|installer/i.test(safeAssetName) || !portableExeFile;
+    const isNsisInstaller = !isPortableRuntime;
     const targetExe = portableExeFile || process.execPath;
     const workDir = path.dirname(targetExe);
     const scriptPath = path.join(updatesDir, 'apply-update.ps1');
@@ -522,25 +634,28 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
           installerExe: stagedExePath,
           targetExe,
           workDir,
+          expectedSha256: actualSha256,
         })
       : buildWindowsSwapScript({
           pid: process.pid,
           targetExe,
           stagedExe: stagedExePath,
           workDir,
+          expectedSha256: actualSha256,
         });
     fs.writeFileSync(scriptPath, scriptBuffer);
 
     const sysRoot = process.env.SystemRoot || 'C:\\Windows';
     const cmdExe = path.join(sysRoot, 'System32', 'cmd.exe');
     const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const launcherArgs = buildWindowsPsLauncherArgs(psExe, scriptPath);
+    const launcherArgs = buildWindowsPsLauncherArgs(psExe);
 
     const child = spawn(cmdExe, launcherArgs, {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
       windowsVerbatimArguments: true,
+      env: { ...process.env, ZENMARK_UPDATE_SCRIPT: scriptPath },
     });
     child.unref();
 
@@ -552,6 +667,7 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
       message: '即将退出并重启至新版本...',
     });
 
+    willRestart = true;
     setTimeout(() => {
       try {
         onBeforeExit?.();
@@ -576,7 +692,9 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
     }
     throw err;
   } finally {
-    updateInProgress = false;
+    if (!willRestart) {
+      updateInProgress = false;
+    }
   }
 }
 
@@ -584,7 +702,8 @@ async function openExternalUrl(rawUrl) {
   if (!isAllowedExternalUrl(rawUrl)) {
     throw new Error('安全策略拦截：仅允许打开 https://github.com/ 链接。');
   }
-  await shell.openExternal(rawUrl);
+  const canonical = new URL(String(rawUrl).trim()).toString();
+  await shell.openExternal(canonical);
   return true;
 }
 
@@ -594,4 +713,5 @@ module.exports = {
   checkAppUpdate,
   downloadAndApplyUpdate,
   openExternalUrl,
+  cleanupStaleBackups,
 };

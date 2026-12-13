@@ -8,6 +8,11 @@ import {
   parseMermaidToCanvas,
   renderCanvasToSvg,
 } from './diagramCanvasModel';
+import {
+  createMaskNonce,
+  replaceTokensOutsideTags,
+  sanitizeMarkdownHtml,
+} from './sanitizeHtml';
 
 export { computeDocStats, extractHeadings, slugifyHeading };
 
@@ -35,44 +40,56 @@ function renderKatexSafe(tex: string, displayMode: boolean): string {
 /**
  * Protect fenced code blocks & inline code while rendering LaTeX math ($...$ and $$...$$).
  */
-function preprocessMath(markdown: string): { text: string; blocks: Map<string, string> } {
-  const blocks = new Map<string, string>();
+function preprocessMath(markdown: string): {
+  text: string;
+  blocks: Map<string, { html: string; attrFallback: string }>;
+} {
+  const nonce = createMaskNonce();
+  const blocks = new Map<string, { html: string; attrFallback: string }>();
   let idx = 0;
 
-  const store = (html: string) => {
-    const token = `@@MDMATHTOKEN${idx++}@@`;
-    blocks.set(token, html);
+  const store = (html: string, rawSource: string) => {
+    const token = `@@ZME${nonce}M${idx++}@@`;
+    blocks.set(token, { html, attrFallback: escapeHtml(rawSource) });
     return token;
   };
+
+  // Normalize Windows CRLF/CR line endings so fenced code masks never break
+  const normalized = markdown.replace(/\r\n?/g, '\n');
 
   // Temporarily mask fenced code blocks and inline code so $ inside code is untouched
   const codeMasks = new Map<string, string>();
   let codeIdx = 0;
-  let working = markdown.replace(/(^|\n)(`{3,}|~{3,})[\s\S]*?\n\2(?=\n|$)/g, (match) => {
-    const key = `@@MDCODEMASK${codeIdx++}@@`;
-    codeMasks.set(key, match);
-    return key;
-  });
+  let working = normalized.replace(
+    /(^|\n)( {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n {0,3}\3+[ \t]*(?=\n|$))/g,
+    (_m, lead: string, block: string) => {
+      const key = `@@ZME${nonce}C${codeIdx++}@@`;
+      codeMasks.set(key, block);
+      return `${lead}${key}`;
+    }
+  );
 
-  working = working.replace(/`[^`\n]+`/g, (match) => {
-    const key = `@@MDCODEMASK${codeIdx++}@@`;
+  working = working.replace(/(`+)([^\n]*?)\1/g, (match) => {
+    const key = `@@ZME${nonce}IC${codeIdx++}@@`;
     codeMasks.set(key, match);
     return key;
   });
 
   // Block math $$ ... $$
-  working = working.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr: string) => {
+  working = working.replace(/\$\$([\s\S]+?)\$\$/g, (raw, expr: string) => {
     const rendered = renderKatexSafe(expr, true);
-    return `\n\n${store(`<div class="md-math-block">${rendered}</div>`)}\n\n`;
+    return `\n\n${store(`<div class="md-math-block">${rendered}</div>`, raw)}\n\n`;
   });
 
-  // Inline math $ ... $ (avoid currency like "$5 and $10" by requiring no leading/trailing space)
-  working = working.replace(/(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\$)/g, (match, pre: string, expr: string) => {
-    // Skip plain numeric currency such as $100
-    if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) return match;
-    const rendered = renderKatexSafe(expr, false);
-    return `${pre}${store(`<span class="md-math-inline">${rendered}</span>`)}`;
-  });
+  // Inline math $ ... $ (avoid currency like "$5~$10" and "$100")
+  working = working.replace(
+    /(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\$|\d)/g,
+    (match, pre: string, expr: string) => {
+      if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) return match;
+      const rendered = renderKatexSafe(expr, false);
+      return `${pre}${store(`<span class="md-math-inline">${rendered}</span>`, `$${expr}$`)}`;
+    }
+  );
 
   // Restore code masks
   for (const [key, original] of codeMasks.entries()) {
@@ -182,19 +199,19 @@ function transformTaskLists(html: string): string {
   });
 }
 
-export function renderMarkdownToHtml(markdown: string): string {
+export function renderMarkdownToHtml(markdown: string, options?: { isDark?: boolean }): string {
   const { text, blocks } = preprocessMath(markdown);
-  const env: Record<string, unknown> = {};
+  const env: Record<string, unknown> = { isDark: Boolean(options?.isDark) };
   let html = parser.render(text, env);
 
-  // Restore math blocks
-  for (const [token, renderedHtml] of blocks.entries()) {
-    html = html.split(`<p>${token}</p>`).join(renderedHtml);
-    html = html.split(token).join(renderedHtml);
+  // Restore math blocks safely outside HTML tags/attributes
+  for (const [token, entry] of blocks.entries()) {
+    html = html.split(`<p>${token}</p>`).join(entry.html);
   }
+  html = replaceTokensOutsideTags(html, blocks);
 
   html = transformTaskLists(html);
-  return html;
+  return sanitizeMarkdownHtml(html);
 }
 
 export function toggleTaskCheckboxInMarkdown(markdown: string, taskIndex: number): string {

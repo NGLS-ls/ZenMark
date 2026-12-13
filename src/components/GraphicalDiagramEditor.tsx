@@ -43,14 +43,8 @@ import {
   type NodeShape,
   type SelectionRect,
 } from '../utils/diagramCanvasModel';
-
-let diagramMermaidPromise: Promise<typeof import('mermaid')> | null = null;
-function loadMermaid() {
-  if (!diagramMermaidPromise) {
-    diagramMermaidPromise = import('mermaid');
-  }
-  return diagramMermaidPromise;
-}
+import { sanitizeSvgHtml } from '../utils/sanitizeHtml';
+import { loadMermaid } from './editor/CustomNodes';
 
 interface GraphicalDiagramEditorProps {
   open: boolean;
@@ -2157,7 +2151,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                   ) : previewSvg ? (
                     <div
                       className="max-w-full [&>svg]:max-w-full [&>svg]:h-auto"
-                      dangerouslySetInnerHTML={{ __html: previewSvg }}
+                      dangerouslySetInnerHTML={{ __html: sanitizeSvgHtml(previewSvg) }}
                     />
                   ) : (
                     <span className="text-xs" style={{ color: 'var(--md-muted)' }}>

@@ -23,8 +23,11 @@ test('firestore.rules enforces verified user ownership, strict key whitelists, a
 });
 
 test('firestore.rules enforces secure list queries and size bounds on strings and arrays', () => {
-  assert.match(rules, /allow list:[\s\S]*?resource\.data\.ownerId == request\.auth\.uid/);
+  assert.match(rules, /allow list:[\s\S]*?isVerifiedOwner\(userId\)[\s\S]*?resource\.data\.ownerId == request\.auth\.uid/);
   assert.match(rules, /data\.title\.size\(\) <= 160/);
-  assert.match(rules, /data\.content\.size\(\) <= 500000/);
-  assert.match(rules, /data\.tags\.size\(\) <= 10/);
+  assert.match(rules, /data\.content\.size\(\) <= 300000/);
+  assert.match(rules, /tags\.size\(\) <= 10/);
+  assert.match(rules, /isValidTag\(tags\[9\]\)/);
+  assert.match(rules, /isValidHexColor\(theme\.bg\)/);
+  assert.match(rules, /isValidShortcutMap\(data\.shortcuts\)/);
 });

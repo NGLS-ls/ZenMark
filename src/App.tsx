@@ -1,4 +1,13 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
@@ -33,6 +42,7 @@ import {
   DEFAULT_CUSTOM_THEME,
   applyThemeToDocument,
   getPairedThemeForMode,
+  resolveActiveTheme,
 } from './utils/themes';
 import {
   DEFAULT_SHORTCUTS,
@@ -164,12 +174,17 @@ function triggerFileDownload(filename: string, content: string, mime: string) {
 export default function App() {
   const isMobile = useIsMobile();
 
-  const [docs, setDocs] = useState<MarkdownDoc[]>(() => loadLocalDocs());
+  const initialDocsRef = useRef<MarkdownDoc[] | null>(null);
+  if (initialDocsRef.current === null) {
+    initialDocsRef.current = loadLocalDocs();
+  }
+  const [docs, setDocs] = useState<MarkdownDoc[]>(() => initialDocsRef.current as MarkdownDoc[]);
   const [activeDocId, setActiveDocId] = useState<string>(() => {
     const saved = localStorage.getItem(ACTIVE_DOC_KEY);
-    const initialDocs = loadLocalDocs();
+    const initialDocs = initialDocsRef.current as MarkdownDoc[];
     return initialDocs.some((d) => d.id === saved) ? (saved as string) : initialDocs[0].id;
   });
+  const [storageWarning, setStorageWarning] = useState<string>('');
   const [prefs, setPrefs] = useState<WorkspacePreferences>(() => loadLocalPrefs());
 
   // Real User-Installed Plugin Ecosystem State (Zero Mock Data)
@@ -248,28 +263,47 @@ export default function App() {
   const headings = useMemo(() => extractHeadings(activeDoc?.content || ''), [activeDoc?.content]);
   const stats = useMemo(() => computeDocStats(activeDoc?.content || ''), [activeDoc?.content]);
 
+  const toastTimerRef = useRef<number | null>(null);
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => {
-      setToastMsg((curr) => (curr === msg ? '' : curr));
-    }, 2200);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg('');
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   const updater = useAppUpdater(showToast);
 
-  // Apply theme CSS variables & html.dark class
+  // Resolve active theme purely during render, then apply CSS variables & html.dark in layout effect
   const resolvedTheme = useMemo(
-    () => applyThemeToDocument(prefs, pluginThemes),
+    () => resolveActiveTheme(prefs, pluginThemes),
     [prefs, pluginThemes]
   );
 
-  // Persist local state
+  useLayoutEffect(() => {
+    applyThemeToDocument(prefs, pluginThemes);
+  }, [prefs, pluginThemes]);
+
+  // Persist local state with explicit quota-overflow alerting (never silently drop edits)
   useEffect(() => {
     try {
       localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(docs));
       localStorage.setItem(ACTIVE_DOC_KEY, activeDocId);
+      setStorageWarning((prev) => (prev ? '' : prev));
     } catch {
-      // Storage quota fallback
+      const warn = '本地缓存已达浏览器容量上限，当前修改未能写入本地缓存！请导出文档、精简大图或清理旧文档。';
+      setStorageWarning(warn);
+      setSyncState('error');
+      setSyncMessage('本地存储空间不足，请立即导出备份');
     }
   }, [docs, activeDocId]);
 
@@ -1716,6 +1750,31 @@ export default function App() {
               onForceSync={handleForceSync}
             />
           </Suspense>
+        )}
+
+        {/* Persistent Storage Quota Overflow Warning */}
+        {storageWarning && (
+          <div
+            role="alert"
+            className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] max-w-xl w-[92vw] px-4 py-2.5 rounded-xl shadow-2xl flex items-center gap-3 text-xs bg-red-600 text-white"
+          >
+            <span className="flex-1 leading-relaxed">{storageWarning}</span>
+            <button
+              type="button"
+              onClick={handleExportMd}
+              className="px-2.5 py-1 rounded-md bg-white/20 hover:bg-white/30 font-medium whitespace-nowrap cursor-pointer"
+            >
+              导出备份
+            </button>
+            <button
+              type="button"
+              onClick={() => setStorageWarning('')}
+              aria-label="关闭存储告警"
+              className="p-1 rounded hover:bg-white/20 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         )}
 
         {/* Smooth Animated Toast Feedback */}

@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it';
 import type { JSONContent } from '@tiptap/react';
+import { createMaskNonce, replaceTokensOutsideTags } from './sanitizeHtml';
 
 function escapeAttr(str: string): string {
   return str
@@ -47,49 +48,60 @@ export function markdownToEditorHtml(markdown: string): string {
     return '<p></p>';
   }
 
-  // Mask fenced code blocks so $$ inside code fences is untouched
+  const nonce = createMaskNonce();
+  // Normalize Windows CRLF/CR line endings so code fence & block regexes never break
+  const normalizedInput = markdown.replace(/\r\n?/g, '\n');
+
+  // Mask fenced code blocks (supporting 0-3 leading spaces, >= opening fence length, trailing spaces)
   const codeMasks = new Map<string, string>();
   let maskIdx = 0;
-  let working = markdown.replace(/(^|\n)(`{3,}|~{3,})[\s\S]*?\n\2(?=\n|$)/g, (match) => {
-    const key = `@@CODECM${maskIdx++}@@`;
-    codeMasks.set(key, match);
-    return key;
-  });
+  let working = normalizedInput.replace(
+    /(^|\n)( {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?\n {0,3}\3+[ \t]*(?=\n|$))/g,
+    (_m, lead: string, block: string) => {
+      const key = `@@ZM${nonce}C${maskIdx++}@@`;
+      codeMasks.set(key, block);
+      return `${lead}${key}`;
+    }
+  );
 
   // Extract $$ ... $$ block math into custom TipTap MathBlock placeholders
-  const mathMasks = new Map<string, string>();
+  const mathMasks = new Map<string, { html: string; attrFallback: string }>();
   let mathIdx = 0;
-  working = working.replace(/\$\$([\s\S]+?)\$\$/g, (_match, expr: string) => {
-    const key = `@@MATHCM${mathIdx++}@@`;
-    mathMasks.set(
-      key,
-      `<div data-type="math-block" data-tex="${escapeAttr(encodeURIComponent(expr.trim()))}"></div>`
-    );
+  working = working.replace(/\$\$([\s\S]+?)\$\$/g, (raw, expr: string) => {
+    const key = `@@ZM${nonce}MB${mathIdx++}@@`;
+    mathMasks.set(key, {
+      html: `<div data-type="math-block" data-tex="${escapeAttr(encodeURIComponent(expr.trim()))}"></div>`,
+      attrFallback: escapeAttr(raw),
+    });
     return `\n\n${key}\n\n`;
   });
 
-  // Extract inline $ ... $ math (avoiding currency like $100 and inline code `...`)
+  // Mask multi-backtick and single-backtick inline code spans
   const inlineCodeMasks = new Map<string, string>();
   let inlineCodeIdx = 0;
-  working = working.replace(/`[^`\n]+`/g, (m) => {
-    const key = `@@INLINECODE${inlineCodeIdx++}@@`;
+  working = working.replace(/(`+)([^\n]*?)\1/g, (m) => {
+    const key = `@@ZM${nonce}IC${inlineCodeIdx++}@@`;
     inlineCodeMasks.set(key, m);
     return key;
   });
 
-  const inlineMathMasks = new Map<string, string>();
+  const inlineMathMasks = new Map<string, { html: string; attrFallback: string }>();
   let inlineMathIdx = 0;
-  working = working.replace(/(^|[^\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$\\])\$(?!\$)/g, (_m, prefix: string, expr: string) => {
-    if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) {
-      return `${prefix}$${expr}$`;
+  // Require closing $ not immediately followed by a digit (avoids currency like "$5~$10")
+  working = working.replace(
+    /(^|[^\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$\\])\$(?!\$|\d)/g,
+    (_m, prefix: string, expr: string) => {
+      if (/^\d+(?:[.,]\d+)?$/.test(expr.trim())) {
+        return `${prefix}$${expr}$`;
+      }
+      const key = `@@ZM${nonce}IM${inlineMathIdx++}@@`;
+      inlineMathMasks.set(key, {
+        html: `<span data-type="inline-math" data-tex="${escapeAttr(encodeURIComponent(expr.trim()))}"></span>`,
+        attrFallback: escapeAttr(`$${expr}$`),
+      });
+      return `${prefix}${key}`;
     }
-    const key = `@@INLINEMATH${inlineMathIdx++}@@`;
-    inlineMathMasks.set(
-      key,
-      `<span data-type="inline-math" data-tex="${escapeAttr(encodeURIComponent(expr.trim()))}"></span>`
-    );
-    return `${prefix}${key}`;
-  });
+  );
 
   for (const [key, original] of inlineCodeMasks.entries()) {
     working = working.split(key).join(original);
@@ -102,14 +114,12 @@ export function markdownToEditorHtml(markdown: string): string {
 
   let html = codecParser.render(working);
 
-  // Restore math blocks & inline math
-  for (const [key, blockHtml] of mathMasks.entries()) {
-    html = html.split(`<p>${key}</p>`).join(blockHtml);
-    html = html.split(key).join(blockHtml);
+  // Restore block math wrapped in <p> first, then safely restore any remaining tokens outside HTML tags
+  for (const [key, entry] of mathMasks.entries()) {
+    html = html.split(`<p>${key}</p>`).join(entry.html);
   }
-  for (const [key, inlineHtml] of inlineMathMasks.entries()) {
-    html = html.split(key).join(inlineHtml);
-  }
+  const allTokenMasks = new Map([...mathMasks.entries(), ...inlineMathMasks.entries()]);
+  html = replaceTokensOutsideTags(html, allTokenMasks);
 
   // Transform GFM task lists into TipTap TaskList / TaskItem structure
   html = html.replace(/<ul>\s*((?:<li>(?:\s*<p>)?\s*\[(?: |x|X)\][\s\S]*?<\/li>\s*)+)<\/ul>/g, (_m, inner: string) => {
