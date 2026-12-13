@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { HeadingItem, MarkdownDoc } from '../types/editor';
 import { computeDocStats } from '../utils/docOutline';
+import { formatRelativeTime } from '../utils/formatUtils';
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu';
 
 interface SidebarProps {
@@ -41,17 +42,7 @@ interface SidebarProps {
   onCloseMobile?: () => void;
 }
 
-function formatRelativeTime(ts: number): string {
-  const diffMin = Math.floor((Date.now() - ts) / 60_000);
-  if (diffMin < 1) return '刚刚';
-  if (diffMin < 60) return `${diffMin} 分钟前`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr} 小时前`;
-  const d = new Date(ts);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
-}
-
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   docs,
   activeDocId,
   headings,
@@ -745,4 +736,4 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
     </aside>
   );
-};
+});

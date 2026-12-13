@@ -50,7 +50,13 @@ import {
   type MarkdownEditCommand,
 } from './utils/shortcuts';
 import { computeDocStats, extractHeadings } from './utils/docOutline';
+import { triggerFileDownload } from './utils/formatUtils';
 import { SEED_DOCUMENTS } from './utils/seedDocs';
+import {
+  loadDocsFromIndexedDb,
+  mergeHydratedDocs,
+  saveDocsToIndexedDb,
+} from './services/localDocStore';
 import { auth, googleProvider } from './services/firebase';
 import {
   deleteDocumentFromCloud,
@@ -159,16 +165,6 @@ function loadEnabledPluginIds(): string[] {
 
 function normalizeLocalPath(fp?: string): string {
   return (fp || '').trim().replace(/\\/g, '/').toLowerCase();
-}
-
-function triggerFileDownload(filename: string, content: string, mime: string) {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 function generateDocId(): string {
@@ -314,18 +310,42 @@ export default function App() {
     applyThemeToDocument(prefs, pluginThemes);
   }, [prefs, pluginThemes]);
 
-  // Debounced local persistence with explicit quota-overflow alerting + unload flush
+  // Hydrate large offline documents (e.g. docs with many Base64 images) from IndexedDB on boot
+  useEffect(() => {
+    let cancelled = false;
+    void loadDocsFromIndexedDb().then((idbDocs) => {
+      if (cancelled || !idbDocs || idbDocs.length === 0) return;
+      setDocs((prev) => mergeHydratedDocs(prev, idbDocs, deletedDocIdsRef.current));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced dual-tier local persistence: IndexedDB (large capacity, primary) + localStorage (fast boot mirror)
   const flushLocalDocsNow = useCallback(() => {
+    const snapshot = docsRef.current;
+    const currentActiveId = activeDocIdRef.current;
+    let lsOk = false;
     try {
-      localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(docsRef.current));
-      localStorage.setItem(ACTIVE_DOC_KEY, activeDocIdRef.current);
-      setStorageWarning((prev) => (prev ? '' : prev));
+      localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(snapshot));
+      localStorage.setItem(ACTIVE_DOC_KEY, currentActiveId);
+      lsOk = true;
     } catch {
-      const warn = '本地缓存已达浏览器容量上限，当前修改未能写入本地缓存！请导出文档、精简大图或清理旧文档。';
-      setStorageWarning(warn);
-      setSyncState('error');
-      setSyncMessage('本地存储空间不足，请立即导出备份');
+      lsOk = false;
     }
+
+    void saveDocsToIndexedDb(snapshot).then((idbOk) => {
+      if (idbOk || lsOk) {
+        setStorageWarning((prev) => (prev ? '' : prev));
+      } else {
+        const warn =
+          '本地存储（IndexedDB 与缓存）均写入受限，当前修改可能无法持久化！请立即导出文档备份。';
+        setStorageWarning(warn);
+        setSyncState('error');
+        setSyncMessage('本地存储空间不足，请立即导出备份');
+      }
+    });
   }, []);
 
   useEffect(() => {

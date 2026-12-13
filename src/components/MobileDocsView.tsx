@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { MarkdownDoc } from '../types/editor';
 import { computeDocStats } from '../utils/docOutline';
+import { formatRelativeTime } from '../utils/formatUtils';
 
 interface MobileDocsViewProps {
   docs: MarkdownDoc[];
@@ -18,16 +19,6 @@ interface MobileDocsViewProps {
   onDeleteDoc: (id: string) => void;
   onTogglePin: (id: string) => void;
   onImportFile: () => void;
-}
-
-function formatRelativeTime(ts: number): string {
-  const diffMin = Math.floor((Date.now() - ts) / 60_000);
-  if (diffMin < 1) return '刚刚';
-  if (diffMin < 60) return `${diffMin} 分钟前`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr} 小时前`;
-  const d = new Date(ts);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 export const MobileDocsView: React.FC<MobileDocsViewProps> = ({

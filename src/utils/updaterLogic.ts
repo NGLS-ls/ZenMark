@@ -180,7 +180,8 @@ export function parseSha256ForAsset(content: string, assetName: string): string 
     const match = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
     if (!match) continue;
     const hash = match[1].toLowerCase();
-    const fileBase = getBasename(match[2].trim()).toLowerCase();
+    const filePart = match[2].trim().replace(/^\.\//, '').replace(/^\.\\/, '');
+    const fileBase = getBasename(filePart).toLowerCase();
     if (fileBase === targetBase) {
       return hash;
     }
@@ -206,10 +207,19 @@ export function formatErrorChain(err: unknown): string {
 
   while (current && !seen.has(current)) {
     seen.add(current);
-    const record = current as { message?: string; cause?: unknown };
+    const record = current as { message?: string; cause?: unknown; errors?: unknown[] };
     const msg = typeof current === 'string' ? current : record.message || String(current);
     if (msg && parts[parts.length - 1] !== msg) {
       parts.push(msg);
+    }
+    if (Array.isArray(record.errors) && record.errors.length > 0) {
+      const sub = record.errors
+        .map((e) => (e && typeof e === 'object' && 'message' in e ? String((e as { message?: unknown }).message) : String(e)))
+        .filter(Boolean)
+        .join('; ');
+      if (sub && parts[parts.length - 1] !== sub) {
+        parts.push(sub);
+      }
     }
     current = record.cause;
   }

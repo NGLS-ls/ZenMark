@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { CustomPluginManifest, MoJianPlugin } from '../plugins/pluginApi';
 import { fetchPluginManifestFromUrl } from '../plugins/pluginManager';
+import { triggerFileDownload } from '../utils/formatUtils';
 
 interface PluginManagerPanelProps {
   allPlugins: MoJianPlugin[];
@@ -155,15 +156,11 @@ export const PluginManagerPanel: React.FC<PluginManagerPanelProps> = ({
   const handleExportPluginJson = (pluginId: string) => {
     const manifest = customManifests.find((m) => m.id === pluginId);
     if (!manifest) return;
-    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${manifest.id}.mojian-plugin.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerFileDownload(
+      `${manifest.id}.mojian-plugin.json`,
+      JSON.stringify(manifest, null, 2),
+      'application/json;charset=utf-8'
+    );
   };
 
   return (
