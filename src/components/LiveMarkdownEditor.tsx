@@ -135,7 +135,7 @@ export interface ActiveFormatState {
 interface LiveMarkdownEditorProps {
   docId: string;
   markdown: string;
-  onChangeMarkdown: (nextMarkdown: string) => void;
+  onChangeMarkdown: (nextMarkdown: string, sourceDocId: string) => void;
   onOpenDiagramBuilder: () => void;
   onFindText?: (query: string) => void;
   onNotify?: (msg: string) => void;
@@ -211,6 +211,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const lastFormatRef = useRef<ActiveFormatState | null>(null);
     const serializeTimerRef = useRef<number | null>(null);
     const pendingEditorForFlushRef = useRef<ReturnType<typeof useEditor>>(null);
+    const pendingDocIdForFlushRef = useRef<string | null>(null);
 
     const flushPendingMarkdown = useCallback(() => {
       if (serializeTimerRef.current) {
@@ -218,12 +219,14 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         serializeTimerRef.current = null;
       }
       const ed = pendingEditorForFlushRef.current;
-      if (!ed) return;
+      const targetDocId = pendingDocIdForFlushRef.current;
+      if (!ed || !targetDocId) return;
       pendingEditorForFlushRef.current = null;
+      pendingDocIdForFlushRef.current = null;
       const nextMd = editorJsonToMarkdown(ed.getJSON());
       if (nextMd !== lastEmittedMarkdownRef.current) {
         lastEmittedMarkdownRef.current = nextMd;
-        onChangeMarkdownRef.current(nextMd);
+        onChangeMarkdownRef.current(nextMd, targetDocId);
       }
     }, []);
 
@@ -490,7 +493,9 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         },
       },
       onUpdate: ({ editor: ed }) => {
+        const editDocId = lastDocIdRef.current;
         pendingEditorForFlushRef.current = ed;
+        pendingDocIdForFlushRef.current = editDocId;
         emitFormatStateRef.current(ed);
         if (serializeTimerRef.current) {
           window.clearTimeout(serializeTimerRef.current);
@@ -498,10 +503,11 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         serializeTimerRef.current = window.setTimeout(() => {
           serializeTimerRef.current = null;
           pendingEditorForFlushRef.current = null;
+          pendingDocIdForFlushRef.current = null;
           const nextMd = editorJsonToMarkdown(ed.getJSON());
           if (nextMd !== lastEmittedMarkdownRef.current) {
             lastEmittedMarkdownRef.current = nextMd;
-            onChangeMarkdownRef.current(nextMd);
+            onChangeMarkdownRef.current(nextMd, editDocId);
           }
         }, 200);
       },
@@ -520,15 +526,12 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       const externalTextChanged = markdown !== lastEmittedMarkdownRef.current;
 
       if (docChanged) {
-        // Cancel any pending debounced update belonging to the previous doc (flush already ran or doc switched)
-        if (serializeTimerRef.current) {
-          window.clearTimeout(serializeTimerRef.current);
-          serializeTimerRef.current = null;
-          pendingEditorForFlushRef.current = null;
-        }
+        // Flush any pending unsaved edits back to the PREVIOUS docId before swapping EditorState
+        flushPendingMarkdown();
         lastDocIdRef.current = docId;
         lastEmittedMarkdownRef.current = markdown;
         setActiveLink(null);
+        if (editor.isDestroyed) return;
         // Recreate a fresh ProseMirror EditorState so undo/redo history never leaks across documents
         const container = document.createElement('div');
         container.innerHTML = markdownToEditorHtml(markdown);
@@ -545,6 +548,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           window.clearTimeout(serializeTimerRef.current);
           serializeTimerRef.current = null;
           pendingEditorForFlushRef.current = null;
+          pendingDocIdForFlushRef.current = null;
         }
         lastEmittedMarkdownRef.current = markdown;
         const { from, to } = editor.state.selection;
@@ -558,7 +562,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         }
         emitFormatState(editor);
       }
-    }, [docId, markdown, editor, emitFormatState]);
+    }, [docId, markdown, editor, emitFormatState, flushPendingMarkdown]);
 
     const removeTrailingSlashTrigger = useCallback(() => {
       if (!editor || !slashTriggeredByKeyRef.current) return;

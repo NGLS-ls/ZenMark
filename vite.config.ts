@@ -13,16 +13,63 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(rootDir, 'package.json'), 'u
 export default defineConfig(() => {
   const buildTarget = process.env.BUILD_TARGET || 'web';
   const enablePwa = buildTarget !== 'electron' && buildTarget !== 'capacitor';
+  const emitCapacitorSwKiller = buildTarget === 'capacitor';
+
+  // Emit a self-destructing sw.js in Capacitor APK builds so devices upgrading from
+  // older VitePWA-enabled APKs (e.g. <= v1.2.0) automatically evict legacy Workbox caches
+  // and unregister the stale Service Worker without requiring users to clear app data.
+  const capacitorSwCleanupPlugin = {
+    name: 'mojian-capacitor-sw-cleanup',
+    generateBundle(this: {
+      emitFile: (file: { type: 'asset'; fileName: string; source: string }) => void;
+    }) {
+      if (!emitCapacitorSwKiller) return;
+      this.emitFile({
+        type: 'asset',
+        fileName: 'sw.js',
+        source: [
+          '// Self-destructing Service Worker for Capacitor native upgrades (evicts legacy VitePWA caches)',
+          "self.addEventListener('install', () => {",
+          '  self.skipWaiting();',
+          '});',
+          "self.addEventListener('activate', (event) => {",
+          '  event.waitUntil(',
+          '    (async () => {',
+          '      try {',
+          '        const keys = await caches.keys();',
+          '        await Promise.all(keys.map((key) => caches.delete(key)));',
+          '      } catch {}',
+          '      try {',
+          '        await self.registration.unregister();',
+          '      } catch {}',
+          '      try {',
+          "        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });",
+          '        for (const client of clients) {',
+          '          if (typeof client.navigate === "function") {',
+          '            client.navigate(client.url).catch(() => {});',
+          '          }',
+          '        }',
+          '      } catch {}',
+          '    })()',
+          '  );',
+          '});',
+          '',
+        ].join('\n'),
+      });
+    },
+  };
 
   return {
     base: './',
     define: {
       __APP_VERSION__: JSON.stringify(pkg.version || '1.0.0'),
       __DEFAULT_GITHUB_REPO__: JSON.stringify('NGLS-ls/ZenMark'),
+      __ENABLE_PWA__: JSON.stringify(enablePwa),
     },
     plugins: [
       react(),
       tailwindcss(),
+      ...(emitCapacitorSwKiller ? [capacitorSwCleanupPlugin] : []),
       ...(enablePwa
         ? [
             VitePWA({

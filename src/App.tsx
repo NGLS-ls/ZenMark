@@ -494,9 +494,8 @@ export default function App() {
   );
 
   // Document CRUD (pure state updaters; cloud save scheduled cleanly outside setDocs)
-  const updateActiveDoc = useCallback(
-    (patch: Partial<MarkdownDoc>) => {
-      const targetId = activeDocIdRef.current;
+  const updateDocById = useCallback(
+    (targetId: string, patch: Partial<MarkdownDoc>) => {
       const now = Date.now();
       const current = docsRef.current.find((d) => d.id === targetId);
       if (!current) return;
@@ -505,6 +504,13 @@ export default function App() {
       scheduleDocCloudSave(updated);
     },
     [scheduleDocCloudSave]
+  );
+
+  const updateActiveDoc = useCallback(
+    (patch: Partial<MarkdownDoc>) => {
+      updateDocById(activeDocIdRef.current, patch);
+    },
+    [updateDocById]
   );
 
   const handleCreateDoc = useCallback(
@@ -1337,7 +1343,9 @@ export default function App() {
                       ref={liveEditorRef}
                       docId={activeDoc.id}
                       markdown={activeDoc.content}
-                      onChangeMarkdown={(nextMd) => updateActiveDoc({ content: nextMd })}
+                      onChangeMarkdown={(nextMd, sourceDocId) =>
+                        updateDocById(sourceDocId, { content: nextMd })
+                      }
                       onOpenDiagramBuilder={() => setDiagramSession({ open: true })}
                       onFindText={handleFindTextFromEditor}
                       onNotify={showToast}
@@ -1675,7 +1683,9 @@ export default function App() {
                     ref={liveEditorRef}
                     docId={activeDoc.id}
                     markdown={activeDoc.content}
-                    onChangeMarkdown={(nextMd) => updateActiveDoc({ content: nextMd })}
+                    onChangeMarkdown={(nextMd, sourceDocId) =>
+                      updateDocById(sourceDocId, { content: nextMd })
+                    }
                     onOpenDiagramBuilder={() => setDiagramSession({ open: true })}
                     onFindText={handleFindTextFromEditor}
                     onNotify={showToast}

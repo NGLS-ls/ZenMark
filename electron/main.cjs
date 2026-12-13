@@ -109,15 +109,24 @@ function assertTrustedSender(event) {
   }
 }
 
-function readLocalMarkdownFile(rawFilePath) {
+function readLocalMarkdownFile(rawFilePath, baseDir) {
   if (!rawFilePath || typeof rawFilePath !== 'string' || isUncPath(rawFilePath)) return null;
   try {
-    const resolved = path.resolve(rawFilePath);
+    const resolved =
+      baseDir && !path.isAbsolute(rawFilePath)
+        ? path.resolve(baseDir, rawFilePath)
+        : path.resolve(rawFilePath);
     if (!fs.existsSync(resolved)) return null;
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > 20 * 1024 * 1024) return null;
     const canonical = authorizeFilePath(resolved) || resolved;
-    const content = fs.readFileSync(canonical, 'utf8');
+    const rawBuf = fs.readFileSync(canonical);
+    let content;
+    if (rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe) {
+      content = rawBuf.subarray(2).toString('utf16le');
+    } else {
+      content = rawBuf.toString('utf8').replace(/^\uFEFF/, '');
+    }
     return {
       filePath: canonical,
       name: path.basename(canonical, path.extname(canonical)) || '未命名文档',
@@ -128,8 +137,8 @@ function readLocalMarkdownFile(rawFilePath) {
   }
 }
 
-function enqueueOrDispatchFile(rawFilePath) {
-  const payload = readLocalMarkdownFile(rawFilePath);
+function enqueueOrDispatchFile(rawFilePath, baseDir) {
+  const payload = readLocalMarkdownFile(rawFilePath, baseDir);
   if (!payload) return;
 
   if (rendererReady && mainWindow && !mainWindow.isDestroyed()) {
@@ -147,10 +156,10 @@ function enqueueOrDispatchFile(rawFilePath) {
   }
 }
 
-function ingestArgvFiles(argv) {
+function ingestArgvFiles(argv, baseDir) {
   const filePaths = extractMarkdownFileArgs(argv, app.isPackaged);
   for (const fp of filePaths) {
-    enqueueOrDispatchFile(fp);
+    enqueueOrDispatchFile(fp, baseDir);
   }
 }
 
@@ -423,8 +432,8 @@ if (!gotSingleInstanceLock) {
   // Capture cold-start file arguments immediately before ready
   ingestArgvFiles(process.argv);
 
-  app.on('second-instance', (_event, commandLine) => {
-    ingestArgvFiles(commandLine);
+  app.on('second-instance', (_event, commandLine, workingDirectory) => {
+    ingestArgvFiles(commandLine, workingDirectory);
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
