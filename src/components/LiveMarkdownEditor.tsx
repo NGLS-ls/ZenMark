@@ -203,6 +203,31 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       async () => {}
     );
     const handleOpenLinkRef = useRef<(rawUrl: string) => Promise<void>>(async () => {});
+    const slashTriggeredByKeyRef = useRef<boolean>(false);
+    const lastFormatRef = useRef<ActiveFormatState | null>(null);
+    const serializeTimerRef = useRef<number | null>(null);
+    const pendingEditorForFlushRef = useRef<ReturnType<typeof useEditor>>(null);
+
+    const flushPendingMarkdown = useCallback(() => {
+      if (serializeTimerRef.current) {
+        window.clearTimeout(serializeTimerRef.current);
+        serializeTimerRef.current = null;
+      }
+      const ed = pendingEditorForFlushRef.current;
+      if (!ed) return;
+      pendingEditorForFlushRef.current = null;
+      const nextMd = editorJsonToMarkdown(ed.getJSON());
+      if (nextMd !== lastEmittedMarkdownRef.current) {
+        lastEmittedMarkdownRef.current = nextMd;
+        onChangeMarkdownRef.current(nextMd);
+      }
+    }, []);
+
+    useEffect(() => {
+      return () => {
+        flushPendingMarkdown();
+      };
+    }, [flushPendingMarkdown]);
 
     const detectActiveLink = useCallback((ed: ReturnType<typeof useEditor>) => {
       if (!ed) {
@@ -233,7 +258,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         const nextTable = ed.isActive('table');
         setInTable(nextTable);
         detectActiveLink(ed);
-        onActiveFormatChange?.({
+        const nextFormat: ActiveFormatState = {
           h1: ed.isActive('heading', { level: 1 }),
           h2: ed.isActive('heading', { level: 2 }),
           h3: ed.isActive('heading', { level: 3 }),
@@ -248,7 +273,28 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           checklist: ed.isActive('taskList'),
           inTable: nextTable,
           link: ed.isActive('link'),
-        });
+        };
+        const prev = lastFormatRef.current;
+        if (
+          !prev ||
+          prev.h1 !== nextFormat.h1 ||
+          prev.h2 !== nextFormat.h2 ||
+          prev.h3 !== nextFormat.h3 ||
+          prev.bold !== nextFormat.bold ||
+          prev.italic !== nextFormat.italic ||
+          prev.strike !== nextFormat.strike ||
+          prev.code !== nextFormat.code ||
+          prev.codeBlock !== nextFormat.codeBlock ||
+          prev.quote !== nextFormat.quote ||
+          prev.ul !== nextFormat.ul ||
+          prev.ol !== nextFormat.ol ||
+          prev.checklist !== nextFormat.checklist ||
+          prev.inTable !== nextFormat.inTable ||
+          prev.link !== nextFormat.link
+        ) {
+          lastFormatRef.current = nextFormat;
+          onActiveFormatChange?.(nextFormat);
+        }
       },
       [onActiveFormatChange, detectActiveLink]
     );
@@ -418,14 +464,17 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           void insertImageFilesRef.current(imageFiles, coords?.pos);
           return true;
         },
-        handleKeyDown: (_view, event) => {
+        handleKeyDown: (view, event) => {
           if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-            // Open slash palette when '/' is pressed at start of line or after whitespace
-            const { $from } = editor?.state.selection || {};
-            if ($from) {
+            // Open slash palette when '/' is pressed at start of line or after whitespace (never inside code)
+            const { $from } = view.state.selection;
+            const inCodeBlock = $from.parent.type.name === 'codeBlock';
+            const inInlineCode = $from.marks().some((m) => m.type.name === 'code');
+            if (!inCodeBlock && !inInlineCode) {
               const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc');
               if (textBefore.trim() === '' || textBefore.endsWith(' ')) {
                 window.setTimeout(() => {
+                  slashTriggeredByKeyRef.current = true;
                   setSlashQuery('');
                   setSlashIndex(0);
                   setSlashOpen(true);
@@ -437,10 +486,23 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         },
       },
       onUpdate: ({ editor: ed }) => {
-        const nextMd = editorJsonToMarkdown(ed.getJSON());
-        lastEmittedMarkdownRef.current = nextMd;
-        onChangeMarkdownRef.current(nextMd);
+        pendingEditorForFlushRef.current = ed;
         emitFormatStateRef.current(ed);
+        if (serializeTimerRef.current) {
+          window.clearTimeout(serializeTimerRef.current);
+        }
+        serializeTimerRef.current = window.setTimeout(() => {
+          serializeTimerRef.current = null;
+          pendingEditorForFlushRef.current = null;
+          const nextMd = editorJsonToMarkdown(ed.getJSON());
+          if (nextMd !== lastEmittedMarkdownRef.current) {
+            lastEmittedMarkdownRef.current = nextMd;
+            onChangeMarkdownRef.current(nextMd);
+          }
+        }, 200);
+      },
+      onBlur: () => {
+        flushPendingMarkdown();
       },
       onSelectionUpdate: ({ editor: ed }) => {
         emitFormatStateRef.current(ed);
@@ -454,6 +516,12 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       const externalTextChanged = markdown !== lastEmittedMarkdownRef.current;
 
       if (docChanged) {
+        // Cancel any pending debounced update belonging to the previous doc (flush already ran or doc switched)
+        if (serializeTimerRef.current) {
+          window.clearTimeout(serializeTimerRef.current);
+          serializeTimerRef.current = null;
+          pendingEditorForFlushRef.current = null;
+        }
         lastDocIdRef.current = docId;
         lastEmittedMarkdownRef.current = markdown;
         setActiveLink(null);
@@ -469,6 +537,11 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         editor.view.updateState(freshState);
         emitFormatState(editor);
       } else if (externalTextChanged) {
+        if (serializeTimerRef.current) {
+          window.clearTimeout(serializeTimerRef.current);
+          serializeTimerRef.current = null;
+          pendingEditorForFlushRef.current = null;
+        }
         lastEmittedMarkdownRef.current = markdown;
         const { from, to } = editor.state.selection;
         editor.commands.setContent(markdownToEditorHtml(markdown), { emitUpdate: false });
@@ -484,7 +557,8 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     }, [docId, markdown, editor, emitFormatState]);
 
     const removeTrailingSlashTrigger = useCallback(() => {
-      if (!editor) return;
+      if (!editor || !slashTriggeredByKeyRef.current) return;
+      slashTriggeredByKeyRef.current = false;
       const { from } = editor.state.selection;
       if (from > 1) {
         const charBefore = editor.state.doc.textBetween(from - 1, from);
@@ -676,6 +750,13 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             chain.setHorizontalRule().run();
             break;
           case 'mathInline':
+            chain
+              .insertContent({
+                type: 'inlineMath',
+                attrs: { tex: 'E = mc^2' },
+              })
+              .run();
+            break;
           case 'mathBlock':
             chain
               .insertContent({
@@ -712,6 +793,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             .run();
         },
         openSlashMenu: () => {
+          slashTriggeredByKeyRef.current = false;
           setSlashQuery('');
           setSlashIndex(0);
           setSlashOpen(true);
@@ -720,9 +802,12 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           const container = scrollContainerRef.current;
           if (!container) return;
           const allHeadings = Array.from(container.querySelectorAll('h1, h2, h3, h4, h5, h6'));
-          const match = allHeadings.find(
+          const matchingText = allHeadings.filter(
             (el) => (el.textContent || '').trim() === heading.text.trim()
           );
+          const dupMatch = heading.id.match(/-(\d+)$/);
+          const dupIdx = dupMatch ? Math.max(0, Number(dupMatch[1]) - 1) : 0;
+          const match = matchingText[dupIdx] || matchingText[0];
           if (match) {
             match.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }
@@ -851,14 +936,18 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     };
 
     const writeClipboardSafe = useCallback(
-      async (text: string, successMsg?: string) => {
+      async (text: string, successMsg?: string): Promise<boolean> => {
         try {
           if (navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(text);
             if (successMsg) onNotify?.(successMsg);
+            return true;
           }
+          onNotify?.('当前环境不支持剪贴板写入');
+          return false;
         } catch {
           onNotify?.('复制失败，请检查剪贴板权限');
+          return false;
         }
       },
       [onNotify]
@@ -959,13 +1048,28 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                         detail: {
                           code: mermaidCode,
                           onSave: (nextCode: string) => {
-                            const node = editor.state.doc.nodeAt(mermaidPos);
-                            if (node && node.type.name === 'mermaidBlock') {
-                              const tr = editor.state.tr.setNodeMarkup(mermaidPos, undefined, {
-                                ...node.attrs,
-                                code: nextCode,
+                            let targetPos = -1;
+                            const direct = editor.state.doc.nodeAt(mermaidPos);
+                            if (direct && direct.type.name === 'mermaidBlock' && String(direct.attrs.code || '') === mermaidCode) {
+                              targetPos = mermaidPos;
+                            } else {
+                              editor.state.doc.descendants((n, p) => {
+                                if (targetPos < 0 && n.type.name === 'mermaidBlock' && String(n.attrs.code || '') === mermaidCode) {
+                                  targetPos = p;
+                                  return false;
+                                }
+                                return true;
                               });
-                              editor.view.dispatch(tr);
+                            }
+                            if (targetPos >= 0) {
+                              const liveNode = editor.state.doc.nodeAt(targetPos);
+                              if (liveNode && liveNode.type.name === 'mermaidBlock') {
+                                const tr = editor.state.tr.setNodeMarkup(targetPos, undefined, {
+                                  ...liveNode.attrs,
+                                  code: nextCode,
+                                });
+                                editor.view.dispatch(tr);
+                              }
                             }
                           },
                         },
@@ -1199,8 +1303,9 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                 disabled: empty,
                 icon: <Scissors className="w-3.5 h-3.5" />,
                 onClick: () => {
-                  void writeClipboardSafe(selectedPlain);
-                  editor.chain().focus().deleteSelection().run();
+                  void writeClipboardSafe(selectedPlain).then((ok) => {
+                    if (ok) editor.chain().focus().deleteSelection().run();
+                  });
                 },
               },
               {
@@ -1420,8 +1525,9 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                 shortcut: 'Ctrl+X',
                 icon: <Scissors className="w-3.5 h-3.5" />,
                 onClick: () => {
-                  void writeClipboardSafe(selectedPlain);
-                  editor.chain().focus().deleteSelection().run();
+                  void writeClipboardSafe(selectedPlain).then((ok) => {
+                    if (ok) editor.chain().focus().deleteSelection().run();
+                  });
                 },
               },
               {
@@ -1720,6 +1826,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           shortcut: '/',
           icon: <Sparkles className="w-3.5 h-3.5" />,
           onClick: () => {
+            slashTriggeredByKeyRef.current = false;
             setSlashQuery('');
             setSlashIndex(0);
             setSlashOpen(true);
@@ -1912,6 +2019,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         {slashOpen && (
           <div
             role="dialog"
+            aria-modal="true"
             aria-label="斜杠命令与插件菜单"
             className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4 bg-black/25"
             onClick={() => setSlashOpen(false)}
@@ -2006,7 +2114,11 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         {imageModalOpen && (
           <div
             role="dialog"
+            aria-modal="true"
             aria-label="插入图片"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setImageModalOpen(false);
+            }}
             className="fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/35"
             onClick={() => setImageModalOpen(false)}
           >
@@ -2164,7 +2276,11 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         {linkModalOpen && (
           <div
             role="dialog"
+            aria-modal="true"
             aria-label="编辑超链接"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setLinkModalOpen(false);
+            }}
             className="fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/35"
             onClick={() => setLinkModalOpen(false)}
           >

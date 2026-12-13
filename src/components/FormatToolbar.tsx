@@ -63,17 +63,32 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [hoverSize, setHoverSize] = useState<{ r: number; c: number }>({ r: 3, c: 3 });
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const tablePickerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!showExportMenu) return;
+    if (!showExportMenu && !showTablePicker) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (showExportMenu && exportMenuRef.current && !exportMenuRef.current.contains(target)) {
         setShowExportMenu(false);
+      }
+      if (showTablePicker && tablePickerRef.current && !tablePickerRef.current.contains(target)) {
+        setShowTablePicker(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowExportMenu(false);
+        setShowTablePicker(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
-    return () => window.removeEventListener('pointerdown', onPointerDown);
-  }, [showExportMenu]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showExportMenu, showTablePicker]);
 
   const desktopItems: Array<{
     id: MarkdownEditCommand;
@@ -238,7 +253,7 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
           ))}
 
           {/* Visual Interactive Table Grid Picker */}
-          <div className="relative">
+          <div ref={tablePickerRef} className="relative">
             <button
               type="button"
               onClick={() => setShowTablePicker((v) => !v)}

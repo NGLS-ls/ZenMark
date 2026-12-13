@@ -171,6 +171,21 @@ function triggerFileDownload(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
+function generateDocId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `doc-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    }
+  } catch {
+    // Fallback below
+  }
+  return `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function docCloudHash(d: MarkdownDoc): string {
+  return `${d.title}\n${d.folder}\n${d.pinned}\n${(d.tags || []).join(',')}\n${d.content}`;
+}
+
 export default function App() {
   const isMobile = useIsMobile();
 
@@ -228,19 +243,25 @@ export default function App() {
   const liveEditorRef = useRef<LiveEditorHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastSavedCloudHashRef = useRef<Record<string, string>>({});
-  const saveTimerRef = useRef<number | null>(null);
+  const saveTimersRef = useRef<Map<string, number>>(new Map());
+  const deletedDocIdsRef = useRef<Set<string>>(new Set());
   const prefSaveTimerRef = useRef<number | null>(null);
+  const pendingFilesConsumedRef = useRef<boolean>(false);
 
   const activeDoc = useMemo(
     () => docs.find((d) => d.id === activeDocId) || docs[0],
     [docs, activeDocId]
   );
 
-  // Keep synchronous refs so Electron IPC cold-start & inline diagram updates never read stale state
+  // Keep synchronous refs so Electron IPC, shortcuts, and debounced saves never read stale state
   const docsRef = useRef<MarkdownDoc[]>(docs);
   docsRef.current = docs;
+  const activeDocRef = useRef<MarkdownDoc>(activeDoc);
+  activeDocRef.current = activeDoc;
   const activeDocIdRef = useRef<string>(activeDoc?.id || activeDocId);
   activeDocIdRef.current = activeDoc?.id || activeDocId;
+  const prefsRef = useRef<WorkspacePreferences>(prefs);
+  prefsRef.current = prefs;
 
   // Build PluginRegistry strictly from real user-installed plugins (zero mock plugins)
   const pluginRegistry = useMemo(() => {
@@ -293,11 +314,11 @@ export default function App() {
     applyThemeToDocument(prefs, pluginThemes);
   }, [prefs, pluginThemes]);
 
-  // Persist local state with explicit quota-overflow alerting (never silently drop edits)
-  useEffect(() => {
+  // Debounced local persistence with explicit quota-overflow alerting + unload flush
+  const flushLocalDocsNow = useCallback(() => {
     try {
-      localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(docs));
-      localStorage.setItem(ACTIVE_DOC_KEY, activeDocId);
+      localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(docsRef.current));
+      localStorage.setItem(ACTIVE_DOC_KEY, activeDocIdRef.current);
       setStorageWarning((prev) => (prev ? '' : prev));
     } catch {
       const warn = '本地缓存已达浏览器容量上限，当前修改未能写入本地缓存！请导出文档、精简大图或清理旧文档。';
@@ -305,7 +326,27 @@ export default function App() {
       setSyncState('error');
       setSyncMessage('本地存储空间不足，请立即导出备份');
     }
-  }, [docs, activeDocId]);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      flushLocalDocsNow();
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [docs, activeDocId, flushLocalDocsNow]);
+
+  useEffect(() => {
+    const onUnload = () => flushLocalDocsNow();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushLocalDocsNow();
+    };
+    window.addEventListener('beforeunload', onUnload);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [flushLocalDocsNow]);
 
   useEffect(() => {
     try {
@@ -354,33 +395,62 @@ export default function App() {
     return unsub;
   }, []);
 
+  // Clear all pending cloud save timers on sign-out or unmount
+  const clearAllCloudTimers = useCallback(() => {
+    saveTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    saveTimersRef.current.clear();
+    if (prefSaveTimerRef.current) {
+      window.clearTimeout(prefSaveTimerRef.current);
+      prefSaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => clearAllCloudTimers();
+  }, [clearAllCloudTimers]);
+
   // Firestore real-time document sync
   const uid = user?.uid;
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!authReady || !uid) {
+      clearAllCloudTimers();
+      return;
+    }
     setSyncState('syncing');
     setSyncMessage('正在连接云端...');
 
     const unsub = subscribeUserDocuments(
       uid,
-      (cloudDocs) => {
+      (cloudDocs, meta) => {
         if (cloudDocs.length > 0) {
+          const activeCloudIds = new Set<string>();
           cloudDocs.forEach((d) => {
-            lastSavedCloudHashRef.current[d.id] = `${d.title}\n${d.folder}\n${d.pinned}\n${d.content}`;
+            activeCloudIds.add(d.id);
+            lastSavedCloudHashRef.current[d.id] = docCloudHash(d);
           });
           setDocs((prevLocal) => {
             const merged = new Map<string, MarkdownDoc>();
-            prevLocal.forEach((d) => merged.set(d.id, d));
+            prevLocal.forEach((d) => {
+              // Remove locally deleted tombstones or cloud-deleted synced docs
+              if (deletedDocIdsRef.current.has(d.id)) return;
+              if (!meta.fromCache && !meta.hasPendingWrites && lastSavedCloudHashRef.current[d.id] && !activeCloudIds.has(d.id)) {
+                delete lastSavedCloudHashRef.current[d.id];
+                return;
+              }
+              merged.set(d.id, d);
+            });
             cloudDocs.forEach((d) => {
+              if (deletedDocIdsRef.current.has(d.id)) return;
               const existing = merged.get(d.id);
               if (!existing || d.updatedAt >= existing.updatedAt) {
                 merged.set(d.id, d);
               }
             });
-            return Array.from(merged.values()).sort((a, b) => {
+            const nextList = Array.from(merged.values()).sort((a, b) => {
               if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
               return b.updatedAt - a.updatedAt;
             });
+            return nextList.length > 0 ? nextList : prevLocal;
           });
         }
         setSyncState('synced');
@@ -388,7 +458,7 @@ export default function App() {
       },
       (err) => {
         setSyncState('error');
-        setSyncMessage(`同步受限：${err.message.slice(0, 48)}`);
+        setSyncMessage(`同步受限：${err.message.slice(0, 60)}`);
       }
     );
 
@@ -405,64 +475,74 @@ export default function App() {
       })
       .catch(() => undefined);
 
-    return unsub;
-  }, [authReady, uid]);
+    return () => {
+      unsub();
+      clearAllCloudTimers();
+    };
+  }, [authReady, uid, clearAllCloudTimers]);
 
-  // Debounced cloud saves
+  // Per-document debounced cloud saves (switching documents never cancels another doc's pending save)
   const scheduleDocCloudSave = useCallback(
     (docItem: MarkdownDoc) => {
       if (!uid || !isOnline) return;
-      const hash = `${docItem.title}\n${docItem.folder}\n${docItem.pinned}\n${docItem.content}`;
+      const hash = docCloudHash(docItem);
       if (lastSavedCloudHashRef.current[docItem.id] === hash) return;
 
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      const existingTimer = saveTimersRef.current.get(docItem.id);
+      if (existingTimer) window.clearTimeout(existingTimer);
       setSyncState('syncing');
       setSyncMessage('正在同步...');
 
-      saveTimerRef.current = window.setTimeout(async () => {
+      const capturedUid = uid;
+      const timerId = window.setTimeout(async () => {
+        saveTimersRef.current.delete(docItem.id);
+        if (deletedDocIdsRef.current.has(docItem.id)) return;
         try {
-          await saveDocumentToCloud(uid, docItem);
+          await saveDocumentToCloud(capturedUid, docItem);
           lastSavedCloudHashRef.current[docItem.id] = hash;
-          setSyncState('synced');
-          setSyncMessage('已云端同步');
-        } catch {
+          if (saveTimersRef.current.size === 0) {
+            setSyncState('synced');
+            setSyncMessage('已云端同步');
+          }
+        } catch (err) {
           setSyncState('error');
-          setSyncMessage('云端同步失败，已保留本地副本');
+          setSyncMessage(
+            err instanceof Error ? err.message.slice(0, 64) : '云端同步失败，已保留本地副本'
+          );
         }
       }, 1200);
+      saveTimersRef.current.set(docItem.id, timerId);
     },
     [uid, isOnline]
   );
 
   const handleUpdatePrefs = useCallback(
     (updater: (prev: WorkspacePreferences) => WorkspacePreferences) => {
-      setPrefs((prev) => {
-        const next = updater(prev);
-        if (uid && isOnline) {
-          if (prefSaveTimerRef.current) window.clearTimeout(prefSaveTimerRef.current);
-          prefSaveTimerRef.current = window.setTimeout(() => {
-            void savePreferencesToCloud(uid, next).catch(() => undefined);
-          }, 1200);
-        }
-        return next;
-      });
+      const next = updater(prefsRef.current);
+      prefsRef.current = next;
+      setPrefs(next);
+      if (uid && isOnline) {
+        if (prefSaveTimerRef.current) window.clearTimeout(prefSaveTimerRef.current);
+        const capturedUid = uid;
+        prefSaveTimerRef.current = window.setTimeout(() => {
+          prefSaveTimerRef.current = null;
+          void savePreferencesToCloud(capturedUid, next).catch(() => undefined);
+        }, 1200);
+      }
     },
     [uid, isOnline]
   );
 
-  // Document CRUD
+  // Document CRUD (pure state updaters; cloud save scheduled cleanly outside setDocs)
   const updateActiveDoc = useCallback(
     (patch: Partial<MarkdownDoc>) => {
       const targetId = activeDocIdRef.current;
       const now = Date.now();
-      setDocs((prev) =>
-        prev.map((d) => {
-          if (d.id !== targetId) return d;
-          const updated: MarkdownDoc = { ...d, ...patch, updatedAt: now };
-          scheduleDocCloudSave(updated);
-          return updated;
-        })
-      );
+      const current = docsRef.current.find((d) => d.id === targetId);
+      if (!current) return;
+      const updated: MarkdownDoc = { ...current, ...patch, updatedAt: now };
+      setDocs((prev) => prev.map((d) => (d.id === targetId ? updated : d)));
+      scheduleDocCloudSave(updated);
     },
     [scheduleDocCloudSave]
   );
@@ -471,7 +551,7 @@ export default function App() {
     (folder = '默认目录') => {
       const now = Date.now();
       const newDoc: MarkdownDoc = {
-        id: `doc-${now.toString(36)}`,
+        id: generateDocId(),
         title: '未命名文档',
         folder,
         pinned: false,
@@ -492,12 +572,12 @@ export default function App() {
 
   const handleDuplicateDoc = useCallback(
     (id: string) => {
-      const source = docs.find((d) => d.id === id);
+      const source = docsRef.current.find((d) => d.id === id);
       if (!source) return;
       const now = Date.now();
       const copy: MarkdownDoc = {
         ...source,
-        id: `doc-${now.toString(36)}`,
+        id: generateDocId(),
         title: `${source.title} (副本)`,
         pinned: false,
         createdAt: now,
@@ -508,15 +588,24 @@ export default function App() {
       scheduleDocCloudSave(copy);
       showToast('已复制文档');
     },
-    [docs, scheduleDocCloudSave, showToast]
+    [scheduleDocCloudSave, showToast]
   );
 
   const handleDeleteDoc = useCallback(
     (id: string) => {
-      if (docs.length <= 1) return;
-      const nextDocs = docs.filter((d) => d.id !== id);
+      const currentDocs = docsRef.current;
+      if (currentDocs.length <= 1) return;
+      const pendingTimer = saveTimersRef.current.get(id);
+      if (pendingTimer) {
+        window.clearTimeout(pendingTimer);
+        saveTimersRef.current.delete(id);
+      }
+      deletedDocIdsRef.current.add(id);
+      delete lastSavedCloudHashRef.current[id];
+
+      const nextDocs = currentDocs.filter((d) => d.id !== id);
       setDocs(nextDocs);
-      if (activeDocId === id) {
+      if (activeDocIdRef.current === id) {
         setActiveDocId(nextDocs[0].id);
       }
       if (uid && isOnline) {
@@ -524,23 +613,23 @@ export default function App() {
       }
       showToast('文档已删除');
     },
-    [docs, activeDocId, uid, isOnline, showToast]
+    [uid, isOnline, showToast]
   );
 
   const handleTogglePin = useCallback(
     (id: string) => {
-      setDocs((prev) => {
-        const next = prev.map((d) => {
-          if (d.id !== id) return d;
-          const updated = { ...d, pinned: !d.pinned, updatedAt: Date.now() };
-          scheduleDocCloudSave(updated);
-          return updated;
-        });
-        return [...next].sort((a, b) => {
-          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-          return b.updatedAt - a.updatedAt;
-        });
-      });
+      const target = docsRef.current.find((d) => d.id === id);
+      if (!target) return;
+      const updated: MarkdownDoc = { ...target, pinned: !target.pinned, updatedAt: Date.now() };
+      setDocs((prev) =>
+        prev
+          .map((d) => (d.id === id ? updated : d))
+          .sort((a, b) => {
+            if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+            return b.updatedAt - a.updatedAt;
+          })
+      );
+      scheduleDocCloudSave(updated);
     },
     [scheduleDocCloudSave]
   );
@@ -549,15 +638,11 @@ export default function App() {
     (id: string, nextTitle: string) => {
       const cleaned = nextTitle.trim();
       if (!cleaned) return;
-      const now = Date.now();
-      setDocs((prev) =>
-        prev.map((d) => {
-          if (d.id !== id) return d;
-          const updated = { ...d, title: cleaned, updatedAt: now };
-          scheduleDocCloudSave(updated);
-          return updated;
-        })
-      );
+      const target = docsRef.current.find((d) => d.id === id);
+      if (!target) return;
+      const updated: MarkdownDoc = { ...target, title: cleaned, updatedAt: Date.now() };
+      setDocs((prev) => prev.map((d) => (d.id === id ? updated : d)));
+      scheduleDocCloudSave(updated);
       showToast(`已重命名为「${cleaned}」`);
     },
     [scheduleDocCloudSave, showToast]
@@ -567,15 +652,11 @@ export default function App() {
     (id: string, nextFolder: string) => {
       const cleaned = nextFolder.trim();
       if (!cleaned) return;
-      const now = Date.now();
-      setDocs((prev) =>
-        prev.map((d) => {
-          if (d.id !== id) return d;
-          const updated = { ...d, folder: cleaned, updatedAt: now };
-          scheduleDocCloudSave(updated);
-          return updated;
-        })
-      );
+      const target = docsRef.current.find((d) => d.id === id);
+      if (!target) return;
+      const updated: MarkdownDoc = { ...target, folder: cleaned, updatedAt: Date.now() };
+      setDocs((prev) => prev.map((d) => (d.id === id ? updated : d)));
+      scheduleDocCloudSave(updated);
       showToast(`已移动至「${cleaned}」`);
     },
     [scheduleDocCloudSave, showToast]
@@ -641,13 +722,13 @@ export default function App() {
 
   const pluginContext = useMemo<PluginCommandContext>(
     () => ({
-      getMarkdown: () => activeDoc.content,
+      getMarkdown: () => activeDocRef.current?.content || '',
       insertMarkdown: (snippet: string) => liveEditorRef.current?.insertMarkdown(snippet),
       replaceMarkdown: (nextMarkdown: string) => updateActiveDoc({ content: nextMarkdown }),
       openDiagramBuilder: () => setDiagramSession({ open: true }),
       notify: showToast,
     }),
-    [activeDoc.content, updateActiveDoc, showToast]
+    [updateActiveDoc, showToast]
   );
 
   // Open one or more local Markdown files (from Electron double-click / Open With / native dialog)
@@ -731,23 +812,24 @@ export default function App() {
     [openLocalMarkdownFiles]
   );
 
-  // Consume cold-start & warm-start .md files opened via Windows Explorer in Electron
+  // Consume cold-start & warm-start .md files opened via Windows Explorer in Electron (StrictMode safe)
   useEffect(() => {
     const desktop = window.mojianDesktop;
     if (!desktop) return;
 
-    let cancelled = false;
-    void desktop.consumePendingFiles?.().then((files) => {
-      if (!cancelled && Array.isArray(files) && files.length > 0) {
-        openLocalMarkdownFiles(files);
-      }
-    });
+    if (!pendingFilesConsumedRef.current) {
+      pendingFilesConsumedRef.current = true;
+      void desktop.consumePendingFiles?.().then((files) => {
+        if (Array.isArray(files) && files.length > 0) {
+          openLocalMarkdownFiles(files);
+        }
+      });
+    }
 
     const unsub = desktop.onFileOpened?.((payload) => {
       openLocalMarkdownPayload(payload);
     });
     return () => {
-      cancelled = true;
       unsub?.();
     };
   }, [openLocalMarkdownFiles, openLocalMarkdownPayload]);
@@ -769,12 +851,13 @@ export default function App() {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
+    reader.onerror = () => showToast('读取导入文件失败，请重试');
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : '';
       const now = Date.now();
       const title = file.name.replace(/\.(md|markdown|txt)$/i, '') || '导入文档';
       const imported: MarkdownDoc = {
-        id: `doc-${now.toString(36)}`,
+        id: generateDocId(),
         title,
         folder: '导入文档',
         pinned: false,
@@ -820,7 +903,9 @@ export default function App() {
       const { renderMarkdownToHtml, buildStandaloneHtmlDocument } = await import(
         './utils/markdownEngine'
       );
-      const bodyHtml = renderMarkdownToHtml(finalMd);
+      const bodyHtml = renderMarkdownToHtml(finalMd, {
+        isDark: resolvedTheme.mode === 'dark',
+      });
       const fullHtml = buildStandaloneHtmlDocument(
         targetDoc.title || '墨简文档',
         bodyHtml,
@@ -834,12 +919,12 @@ export default function App() {
   );
 
   const handleExportMd = useCallback(async () => {
-    await exportDocAsMd(activeDoc);
-  }, [activeDoc, exportDocAsMd]);
+    if (activeDocRef.current) await exportDocAsMd(activeDocRef.current);
+  }, [exportDocAsMd]);
 
   const handleExportHtml = useCallback(async () => {
-    await exportDocAsHtml(activeDoc);
-  }, [activeDoc, exportDocAsHtml]);
+    if (activeDocRef.current) await exportDocAsHtml(activeDocRef.current);
+  }, [exportDocAsHtml]);
 
   const handlePrintPdf = useCallback(() => {
     setMobileExportSheetOpen(false);
@@ -890,11 +975,12 @@ export default function App() {
   };
 
   const handleForceSync = useCallback(async () => {
-    if (window.mojianDesktop?.saveMarkdownFile && activeDoc?.filePath) {
+    const currentActive = activeDocRef.current;
+    if (window.mojianDesktop?.saveMarkdownFile && currentActive?.filePath) {
       const res = await window.mojianDesktop.saveMarkdownFile(
-        activeDoc.title || 'document',
-        activeDoc.content,
-        activeDoc.filePath
+        currentActive.title || 'document',
+        currentActive.content,
+        currentActive.filePath
       );
       const saved = typeof res === 'boolean' ? res : res?.saved;
       if (saved && !uid) {
@@ -910,17 +996,17 @@ export default function App() {
     setSyncMessage('正在推送至云端...');
     try {
       await Promise.all([
-        ...docs.map((d) => saveDocumentToCloud(uid, d)),
-        savePreferencesToCloud(uid, prefs),
+        ...docsRef.current.map((d) => saveDocumentToCloud(uid, d)),
+        savePreferencesToCloud(uid, prefsRef.current),
       ]);
       setSyncState('synced');
       setSyncMessage('全部文档与设置已同步');
       showToast('云端同步完成');
-    } catch {
+    } catch (err) {
       setSyncState('error');
-      setSyncMessage('同步失败，请检查网络连接');
+      setSyncMessage(err instanceof Error ? err.message.slice(0, 64) : '同步失败，请检查网络连接');
     }
-  }, [uid, docs, prefs, activeDoc, showToast]);
+  }, [uid, showToast]);
 
   const toggleDarkMode = useCallback(() => {
     handleUpdatePrefs((prev) => {
@@ -1264,12 +1350,22 @@ export default function App() {
                       pluginActions={pluginToolbarActions}
                       pluginContext={pluginContext}
                     />
+                    {showFindReplace && (
+                      <FindReplaceBar
+                        content={activeDoc.content}
+                        initialQuery={findInitialQuery}
+                        onReplaceAll={(nextContent) => updateActiveDoc({ content: nextContent })}
+                        onClose={() => setShowFindReplace(false)}
+                      />
+                    )}
                     <LiveMarkdownEditor
                       ref={liveEditorRef}
                       docId={activeDoc.id}
                       markdown={activeDoc.content}
                       onChangeMarkdown={(nextMd) => updateActiveDoc({ content: nextMd })}
                       onOpenDiagramBuilder={() => setDiagramSession({ open: true })}
+                      onFindText={handleFindTextFromEditor}
+                      onNotify={showToast}
                       onActiveFormatChange={setActiveFormat}
                       pluginSlashCommands={pluginSlashCommands}
                       pluginContext={pluginContext}
@@ -1317,6 +1413,9 @@ export default function App() {
             <AnimatePresence>
               {mobileExportSheetOpen && (
                 <motion.div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="导出当前文档"
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
@@ -1377,13 +1476,14 @@ export default function App() {
               )}
             </AnimatePresence>
 
-            {/* Native 4-Tab Mobile Bottom Bar (56px; 48+56=104px = 12.3% <= 15% cap, NO 插件 tab!) */}
+            {/* Native 4-Tab Mobile Bottom Bar (with iOS/Android safe-area-inset-bottom) */}
             <nav
               aria-label="移动端底部导航"
-              className="fixed bottom-0 left-0 right-0 z-40 h-14 px-2 grid grid-cols-4 items-center no-print"
+              className="fixed bottom-0 left-0 right-0 z-40 min-h-14 px-2 grid grid-cols-4 items-center no-print"
               style={{
                 backgroundColor: 'var(--md-surface)',
                 borderTop: '1px solid var(--md-border)',
+                paddingBottom: 'env(safe-area-inset-bottom, 0px)',
               }}
             >
               {mobileNavTabs.map((tab) => (

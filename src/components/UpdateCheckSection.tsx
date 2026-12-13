@@ -123,7 +123,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
         <div className="space-y-0.5 min-w-0">
           <div className="flex items-center gap-2">
             <ArrowUpCircle className="w-4 h-4 shrink-0" style={{ color: 'var(--md-accent)' }} />
-            <h4 className={compact ? 'text-sm font-semibold' : 'text-sm font-semibold'}>
+            <h4 className="text-sm font-semibold">
               检查更新
             </h4>
             <span
@@ -195,7 +195,11 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
                 ? `发现新版本：v${currentVersion} → v${latestVersion}`
                 : updateInfo?.detail || '点击「检查更新」获取 GitHub Releases 最新版本信息。'}
           </span>
-          {!checking && !hasUpdate && updateInfo && !updateInfo.auth_required && (
+          {!checking &&
+            !hasUpdate &&
+            updateInfo &&
+            !updateInfo.auth_required &&
+            (updateInfo.status ? updateInfo.status === 'up_to_date' : Boolean(updateInfo.latest_version)) && (
             <CheckCircle2
               className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400"
               aria-hidden="true"

@@ -8,6 +8,7 @@ directories:
 files:
   - dist/**/*
   - electron/**/*
+  - "!electron/installer.nsh"
   - package.json
   - "!node_modules/**/*"
 extraMetadata:
@@ -24,6 +25,11 @@ fileAssociations:
     mimeType: text/markdown
     role: Editor
   - ext: mdown
+    name: Markdown Document
+    description: Markdown 文档 (墨简 Markdown)
+    mimeType: text/markdown
+    role: Editor
+  - ext: mkd
     name: Markdown Document
     description: Markdown 文档 (墨简 Markdown)
     mimeType: text/markdown

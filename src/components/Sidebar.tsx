@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
@@ -257,10 +257,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     });
   };
 
+  const effectiveFolder = folders.includes(selectedFolder) ? selectedFolder : '全部';
+
   const filteredDocs = useMemo(() => {
     const q = queryText.trim().toLowerCase();
     return docs.filter((doc) => {
-      if (selectedFolder !== '全部' && (doc.folder || '默认目录') !== selectedFolder) {
+      if (effectiveFolder !== '全部' && (doc.folder || '默认目录') !== effectiveFolder) {
         return false;
       }
       if (!q) return true;
@@ -270,7 +272,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
         doc.folder.toLowerCase().includes(q)
       );
     });
-  }, [docs, queryText, selectedFolder]);
+  }, [docs, queryText, effectiveFolder]);
+
+  useEffect(() => {
+    if (!deleteConfirmDoc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDeleteConfirmDoc(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [deleteConfirmDoc]);
 
   return (
     <aside
@@ -543,7 +557,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         {docs.length > 1 && (
                           <button
                             type="button"
-                            onClick={() => onDeleteDoc(doc.id)}
+                            onClick={() => setDeleteConfirmDoc(doc)}
                             aria-label={`删除「${doc.title}」`}
                             title="删除文档"
                             className="p-1.5 rounded hover:text-red-500 cursor-pointer"

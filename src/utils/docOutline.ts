@@ -14,20 +14,37 @@ export function slugifyHeading(text: string): string {
 export function extractHeadings(markdown: string): HeadingItem[] {
   const headings: HeadingItem[] = [];
   const slugCounts: Record<string, number> = {};
-  const lines = markdown.split('\n');
-  let inCodeFence = false;
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  let openFenceChar: '`' | '~' | null = null;
+  let openFenceLen = 0;
 
   lines.forEach((line, index) => {
-    if (/^\s*(`{3,}|~{3,})/.test(line)) {
-      inCodeFence = !inCodeFence;
-      return;
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const ch = marker[0] as '`' | '~';
+      const rest = fenceMatch[2].trim();
+      if (!openFenceChar) {
+        openFenceChar = ch;
+        openFenceLen = marker.length;
+        return;
+      }
+      if (ch === openFenceChar && marker.length >= openFenceLen && rest === '') {
+        openFenceChar = null;
+        openFenceLen = 0;
+        return;
+      }
     }
-    if (inCodeFence) return;
+    if (openFenceChar) return;
 
     const match = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (match) {
       const level = match[1].length;
-      const text = match[2].replace(/[*_`~]/g, '').trim();
+      // Preserve intra-word underscores (e.g. snake_case identifiers) while stripping emphasis delimiters
+      const text = match[2]
+        .replace(/[*`~]/g, '')
+        .replace(/(^|\s)_+|_+(\s|$)/g, '$1$2')
+        .trim();
       const baseSlug = slugifyHeading(text);
       slugCounts[baseSlug] = (slugCounts[baseSlug] || 0) + 1;
       const id = slugCounts[baseSlug] === 1 ? baseSlug : `${baseSlug}-${slugCounts[baseSlug]}`;
@@ -47,7 +64,7 @@ export function computeDocStats(markdown: string): DocStats {
   const latinWords = (trimmed.replace(/[\u4e00-\u9fa5]/g, ' ').match(/[a-zA-Z0-9_'-]+/g) || []).length;
   const words = cjkChars + latinWords;
   const characters = markdown.length;
-  const lines = markdown.split('\n').length;
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n').length;
   const readingMinutes = Math.max(1, Math.ceil(words / 300));
   return { words, characters, lines, readingMinutes };
 }

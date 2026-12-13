@@ -160,10 +160,10 @@ export function generateFlowchartFromEdges(
 export function generatePieFromSlices(title: string, slices: { label: string; value: number }[]): string {
   const valid = slices.filter((s) => s.label.trim() && s.value > 0);
   if (valid.length === 0) return DIAGRAM_TEMPLATES[4].code;
-  const safeTitle = title.trim() || '数据分布';
+  const safeTitle = title.replace(/\r?\n/g, ' ').trim() || '数据分布';
   const lines = ['pie showData', `  title ${safeTitle}`];
   for (const s of valid) {
-    lines.push(`  "${s.label.trim().replace(/"/g, "'")}" : ${s.value}`);
+    lines.push(`  "${s.label.replace(/\r?\n/g, ' ').trim().replace(/"/g, "'")}" : ${s.value}`);
   }
   return lines.join('\n');
 }

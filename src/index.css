@@ -351,6 +351,18 @@ body,
   overflow-x: auto;
 }
 
+.md-preview-prose .md-live-editor table {
+  display: table;
+  width: 100%;
+  table-layout: auto;
+  border-collapse: collapse;
+}
+
+.md-preview-prose .md-live-editor .tableWrapper {
+  overflow-x: auto;
+  margin: 1.25em 0;
+}
+
 .md-preview-prose th,
 .md-preview-prose td {
   border: 1px solid var(--md-border);

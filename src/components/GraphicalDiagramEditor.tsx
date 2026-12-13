@@ -122,35 +122,55 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   zoomRef.current = zoom;
 
   const rawCanvasBounds = useMemo(() => computeCanvasBounds(nodes, 960, 520, 240), [nodes]);
-  const dragBoundsRef = useRef<{ minX: number; minY: number; maxX: number; maxY: number } | null>(null);
-  const canvasBounds = useMemo(() => {
+  const [lockedDragBounds, setLockedDragBounds] = useState<{
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  } | null>(null);
+
+  useEffect(() => {
     if (!isDraggingNodes) {
-      dragBoundsRef.current = null;
-      return rawCanvasBounds;
+      setLockedDragBounds(null);
+      return;
     }
     const rawMaxX = rawCanvasBounds.minX + rawCanvasBounds.width;
     const rawMaxY = rawCanvasBounds.minY + rawCanvasBounds.height;
-    if (!dragBoundsRef.current) {
-      dragBoundsRef.current = {
-        minX: rawCanvasBounds.minX,
-        minY: rawCanvasBounds.minY,
-        maxX: rawMaxX,
-        maxY: rawMaxY,
-      };
+    setLockedDragBounds((prev) => {
+      if (!prev) {
+        return {
+          minX: rawCanvasBounds.minX,
+          minY: rawCanvasBounds.minY,
+          maxX: rawMaxX,
+          maxY: rawMaxY,
+        };
+      }
+      const nextMinX = Math.min(prev.minX, rawCanvasBounds.minX);
+      const nextMinY = Math.min(prev.minY, rawCanvasBounds.minY);
+      const nextMaxX = Math.max(prev.maxX, rawMaxX);
+      const nextMaxY = Math.max(prev.maxY, rawMaxY);
+      if (
+        nextMinX === prev.minX &&
+        nextMinY === prev.minY &&
+        nextMaxX === prev.maxX &&
+        nextMaxY === prev.maxY
+      ) {
+        return prev;
+      }
+      return { minX: nextMinX, minY: nextMinY, maxX: nextMaxX, maxY: nextMaxY };
+    });
+  }, [rawCanvasBounds, isDraggingNodes]);
+
+  const canvasBounds = useMemo(() => {
+    if (!isDraggingNodes || !lockedDragBounds) {
       return rawCanvasBounds;
     }
-    const nextMinX = Math.min(dragBoundsRef.current.minX, rawCanvasBounds.minX);
-    const nextMinY = Math.min(dragBoundsRef.current.minY, rawCanvasBounds.minY);
-    const nextMaxX = Math.max(dragBoundsRef.current.maxX, rawMaxX);
-    const nextMaxY = Math.max(dragBoundsRef.current.maxY, rawMaxY);
-    dragBoundsRef.current = { minX: nextMinX, minY: nextMinY, maxX: nextMaxX, maxY: nextMaxY };
-    return {
-      minX: nextMinX,
-      minY: nextMinY,
-      width: nextMaxX - nextMinX,
-      height: nextMaxY - nextMinY,
-    };
-  }, [rawCanvasBounds, isDraggingNodes]);
+    const minX = Math.min(lockedDragBounds.minX, rawCanvasBounds.minX);
+    const minY = Math.min(lockedDragBounds.minY, rawCanvasBounds.minY);
+    const maxX = Math.max(lockedDragBounds.maxX, rawCanvasBounds.minX + rawCanvasBounds.width);
+    const maxY = Math.max(lockedDragBounds.maxY, rawCanvasBounds.minY + rawCanvasBounds.height);
+    return { minX, minY, width: maxX - minX, height: maxY - minY };
+  }, [rawCanvasBounds, isDraggingNodes, lockedDragBounds]);
   const canvasBoundsRef = useRef(canvasBounds);
   canvasBoundsRef.current = canvasBounds;
   const prevMinOriginRef = useRef<{ minX: number; minY: number }>({
@@ -624,6 +644,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
           const removeSet = new Set(selectedNodeIds);
           setNodes((prev) => prev.filter((n) => !removeSet.has(n.id)));
           setEdges((prev) => prev.filter((ed) => !removeSet.has(ed.from) && !removeSet.has(ed.to)));
+          setConnectSourceId((cur) => (cur && removeSet.has(cur) ? null : cur));
           setSelectedNodeIds([]);
         } else if (selectedEdgeId) {
           e.preventDefault();
@@ -631,10 +652,14 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
           setSelectedEdgeId(null);
         }
       } else if (e.key === 'Escape') {
-        setSelectedNodeIds([]);
-        setSelectedEdgeId(null);
-        setConnectSourceId(null);
-        setMarqueeRect(null);
+        if (selectedNodeIds.length > 0 || selectedEdgeId || connectSourceId || marqueeRect) {
+          setSelectedNodeIds([]);
+          setSelectedEdgeId(null);
+          setConnectSourceId(null);
+          setMarqueeRect(null);
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1170,6 +1195,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     setSelectedEdgeId(null);
                   }}
                   onDoubleClick={(e) => {
+                    if (e.target !== svgRef.current) return;
                     const pt = getSvgCoords(e.clientX, e.clientY);
                     handleAddNode(Math.round(pt.x - 70), Math.round(pt.y - 27));
                   }}
@@ -1914,9 +1940,21 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                               <button
                                 type="button"
                                 aria-label={`删除角色 ${actor}`}
-                                onClick={() =>
-                                  setSeqActors((prev) => prev.filter((_, i) => i !== idx))
-                                }
+                                onClick={() => {
+                                  const removedName = seqActors[idx];
+                                  const remaining = seqActors.filter((_, i) => i !== idx);
+                                  const fallbackActor = remaining[0] || '';
+                                  setSeqActors(remaining);
+                                  setSeqMessages((prev) =>
+                                    prev
+                                      .filter((m) => !(m.from === removedName && m.to === removedName))
+                                      .map((m) => ({
+                                        ...m,
+                                        from: m.from === removedName ? fallbackActor : m.from,
+                                        to: m.to === removedName ? fallbackActor : m.to,
+                                      }))
+                                  );
+                                }}
                                 className="text-xs cursor-pointer hover:text-red-500"
                                 style={{ color: 'var(--md-muted)' }}
                               >

@@ -41,6 +41,7 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
 }) => {
   const [queryText, setQueryText] = useState('');
   const [selectedFolder, setSelectedFolder] = useState<string>('全部');
+  const [deleteConfirmDoc, setDeleteConfirmDoc] = useState<MarkdownDoc | null>(null);
 
   const folders = useMemo(() => {
     const set = new Set<string>(['全部']);
@@ -48,10 +49,12 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
     return Array.from(set);
   }, [docs]);
 
+  const effectiveFolder = folders.includes(selectedFolder) ? selectedFolder : '全部';
+
   const filteredDocs = useMemo(() => {
     const q = queryText.trim().toLowerCase();
     return docs.filter((doc) => {
-      if (selectedFolder !== '全部' && (doc.folder || '默认目录') !== selectedFolder) {
+      if (effectiveFolder !== '全部' && (doc.folder || '默认目录') !== effectiveFolder) {
         return false;
       }
       if (!q) return true;
@@ -61,7 +64,7 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
         doc.folder.toLowerCase().includes(q)
       );
     });
-  }, [docs, queryText, selectedFolder]);
+  }, [docs, queryText, effectiveFolder]);
 
   return (
     <div
@@ -229,7 +232,7 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.88 }}
-                      onClick={() => onDeleteDoc(doc.id)}
+                      onClick={() => setDeleteConfirmDoc(doc)}
                       aria-label={`删除「${doc.title}」`}
                       className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl cursor-pointer hover:text-red-500"
                       style={{ color: 'var(--md-muted)' }}
@@ -249,7 +252,7 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
         type="button"
         whileHover={{ scale: 1.04 }}
         whileTap={{ scale: 0.92 }}
-        onClick={() => onCreateDoc(selectedFolder === '全部' ? '默认目录' : selectedFolder)}
+        onClick={() => onCreateDoc(effectiveFolder === '全部' ? '默认目录' : effectiveFolder)}
         aria-label="新建文档"
         className="fixed bottom-18 right-4 z-30 h-13 px-4 rounded-2xl text-white font-medium text-sm shadow-lg flex items-center gap-2 cursor-pointer"
         style={{ backgroundColor: 'var(--md-accent)' }}
@@ -257,6 +260,58 @@ export const MobileDocsView: React.FC<MobileDocsViewProps> = ({
         <FilePlus2 className="w-4 h-4" />
         新建
       </motion.button>
+
+      {deleteConfirmDoc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="确认删除文档"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
+          onClick={() => setDeleteConfirmDoc(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs rounded-2xl p-5 shadow-2xl space-y-4"
+            style={{
+              backgroundColor: 'var(--md-bg)',
+              border: '1px solid var(--md-border)',
+              color: 'var(--md-text)',
+            }}
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold">确认删除文档？</h3>
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--md-muted)' }}>
+                即将删除「{deleteConfirmDoc.title || '未命名文档'}」，此操作无法撤销。
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmDoc(null)}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--md-surface)',
+                  border: '1px solid var(--md-border)',
+                  color: 'var(--md-text)',
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = deleteConfirmDoc.id;
+                  setDeleteConfirmDoc(null);
+                  onDeleteDoc(id);
+                }}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium text-white bg-red-600 cursor-pointer"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

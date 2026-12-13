@@ -55,10 +55,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const submenuRef = useRef<HTMLDivElement | null>(null);
   const triggerRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const hoverCloseTimerRef = useRef<number | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
   const [subPos, setSubPos] = useState<SubmenuPosition | null>(null);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [openSubId, setOpenSubId] = useState<string | null>(null);
+  const [subActiveIndex, setSubActiveIndex] = useState<number>(-1);
 
   const actionableIndices = useMemo(() => {
     const indices: number[] = [];
@@ -79,12 +81,32 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     return null;
   }, [items, openSubId]);
 
+  const subActionableIndices = useMemo(() => {
+    const indices: number[] = [];
+    if (!activeSubEntry?.children) return indices;
+    activeSubEntry.children.forEach((sub, idx) => {
+      if (sub.type === 'action' && !sub.disabled) {
+        indices.push(idx);
+      }
+    });
+    return indices;
+  }, [activeSubEntry]);
+
+  const clearHoverCloseTimer = () => {
+    if (hoverCloseTimerRef.current) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     if (open) {
       setActiveIndex(-1);
       setOpenSubId(null);
       setSubPos(null);
+      setSubActiveIndex(-1);
     }
+    return () => clearHoverCloseTimer();
   }, [open, x, y]);
 
   useLayoutEffect(() => {
@@ -158,6 +180,15 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        e.stopPropagation();
+        if (openSubId && subActionableIndices.length > 0) {
+          setSubActiveIndex((prev) => {
+            const curPos = subActionableIndices.indexOf(prev);
+            const nextPos = curPos === -1 ? 0 : (curPos + 1) % subActionableIndices.length;
+            return subActionableIndices[nextPos];
+          });
+          return;
+        }
         setActiveIndex((prev) => {
           const curPos = actionableIndices.indexOf(prev);
           const nextPos = curPos === -1 ? 0 : (curPos + 1) % actionableIndices.length;
@@ -165,6 +196,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         });
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
+        if (openSubId && subActionableIndices.length > 0) {
+          setSubActiveIndex((prev) => {
+            const curPos = subActionableIndices.indexOf(prev);
+            const nextPos =
+              curPos <= 0 ? subActionableIndices.length - 1 : (curPos - 1) % subActionableIndices.length;
+            return subActionableIndices[nextPos];
+          });
+          return;
+        }
         setActiveIndex((prev) => {
           const curPos = actionableIndices.indexOf(prev);
           const nextPos =
@@ -175,19 +216,37 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const current = items[activeIndex];
         if (current && current.type === 'action' && current.children?.length) {
           e.preventDefault();
+          e.stopPropagation();
           setOpenSubId(current.id);
+          const firstSub = current.children.findIndex((c) => c.type === 'action' && !c.disabled);
+          setSubActiveIndex(firstSub);
         }
       } else if (e.key === 'ArrowLeft') {
         if (openSubId) {
           e.preventDefault();
+          e.stopPropagation();
           setOpenSubId(null);
+          setSubActiveIndex(-1);
         }
       } else if (e.key === 'Enter' || e.key === ' ') {
+        if (openSubId && activeSubEntry?.children && subActiveIndex >= 0) {
+          const sub = activeSubEntry.children[subActiveIndex];
+          if (sub && sub.type === 'action' && !sub.disabled && sub.onClick) {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+            sub.onClick();
+            return;
+          }
+        }
         const current = items[activeIndex];
         if (current && current.type === 'action' && !current.disabled) {
           e.preventDefault();
+          e.stopPropagation();
           if (current.children?.length) {
             setOpenSubId(current.id);
+            const firstSub = current.children.findIndex((c) => c.type === 'action' && !c.disabled);
+            setSubActiveIndex(firstSub);
           } else if (current.onClick) {
             onClose();
             current.onClick();
@@ -201,14 +260,26 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     window.addEventListener('resize', onClose);
     window.addEventListener('blur', onClose);
     window.addEventListener('wheel', handleScroll, { passive: true });
+    window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', onClose);
       window.removeEventListener('blur', onClose);
       window.removeEventListener('wheel', handleScroll);
+      window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [open, onClose, items, actionableIndices, activeIndex, openSubId]);
+  }, [
+    open,
+    onClose,
+    items,
+    actionableIndices,
+    activeIndex,
+    openSubId,
+    activeSubEntry,
+    subActionableIndices,
+    subActiveIndex,
+  ]);
 
   if (!open || items.length === 0 || typeof document === 'undefined') return null;
 
@@ -304,8 +375,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             }}
             className="relative"
             onMouseEnter={() => {
+              clearHoverCloseTimer();
               if (!entry.disabled) setActiveIndex(idx);
-              setOpenSubId(hasChildren && !entry.disabled ? entry.id : null);
+              if (hasChildren && !entry.disabled) {
+                setOpenSubId(entry.id);
+                setSubActiveIndex(-1);
+              } else if (openSubId) {
+                // Brief tolerance so diagonal pointer movement toward the open submenu does not collapse it
+                hoverCloseTimerRef.current = window.setTimeout(() => {
+                  setOpenSubId(null);
+                  setSubActiveIndex(-1);
+                }, 140);
+              }
             }}
           >
             <button
@@ -375,6 +456,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           role="menu"
           aria-label={activeSubEntry.label}
           data-testid="custom-context-submenu"
+          onMouseEnter={clearHoverCloseTimer}
           onContextMenu={(e) => e.preventDefault()}
           className="fixed z-[110] min-w-[184px] max-w-[248px] py-1.5 rounded-xl shadow-2xl select-none text-xs overflow-y-auto"
           style={{
@@ -387,7 +469,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             color: 'var(--md-text)',
           }}
         >
-          {activeSubEntry.children.map((sub) => {
+          {activeSubEntry.children.map((sub, subIdx) => {
             if (sub.type === 'separator') {
               return (
                 <div
@@ -410,6 +492,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               );
             }
             if (sub.type !== 'action') return null;
+            const subFocused = subActiveIndex === subIdx;
             return (
               <button
                 key={sub.id}
@@ -425,11 +508,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left transition-colors hover:opacity-85 ${
                   sub.disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
                 } ${sub.danger && !sub.disabled ? 'text-red-600 dark:text-red-400' : ''}`}
-                onMouseEnter={(e) => {
-                  if (!sub.disabled) e.currentTarget.style.backgroundColor = 'var(--md-surface)';
+                style={{
+                  backgroundColor: subFocused && !sub.disabled ? 'var(--md-surface)' : 'transparent',
                 }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = 'transparent';
+                onMouseEnter={() => {
+                  if (!sub.disabled) setSubActiveIndex(subIdx);
                 }}
               >
                 <span className="flex items-center gap-2 min-w-0">

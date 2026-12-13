@@ -726,7 +726,7 @@ export function autoLayoutNodes(
 }
 
 function formatNodeSyntax(node: CanvasNode): string {
-  const safe = node.label.trim().replace(/"/g, "'") || node.id;
+  const safe = node.label.replace(/\r?\n/g, ' ').trim().replace(/"/g, "'") || node.id;
   switch (node.shape) {
     case 'diamond':
       return `${node.id}{"${safe}"}`;
@@ -770,7 +770,11 @@ export function serializeCanvasToMermaid(state: DiagramCanvasState): string {
     if (!nodeMap.has(edge.from) || !nodeMap.has(edge.to)) continue;
     const arrow =
       edge.style === 'dashed' ? '-.->' : edge.style === 'thick' ? '==>' : '-->';
-    const label = edge.label.trim().replace(/"/g, "'");
+    const label = edge.label
+      .replace(/\r?\n/g, ' ')
+      .replace(/\|/g, '／')
+      .trim()
+      .replace(/"/g, "'");
     if (label) {
       lines.push(`  ${edge.from} ${arrow}|${label}| ${edge.to}`);
     } else {
@@ -812,22 +816,22 @@ function parseNodeToken(raw: string): { id: string; label?: string; shape?: Node
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  const dbMatch = trimmed.match(/^([a-zA-Z0-9_]+)\[\("?(.+?)"?\)\]$/);
+  const dbMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\[\("?(.+?)"?\)\]$/);
   if (dbMatch) return { id: dbMatch[1], label: dbMatch[2], shape: 'database' };
 
-  const pillMatch = trimmed.match(/^([a-zA-Z0-9_]+)\(\["?(.+?)"?\]\)$/);
+  const pillMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\(\["?(.+?)"?\]\)$/);
   if (pillMatch) return { id: pillMatch[1], label: pillMatch[2], shape: 'pill' };
 
-  const diamondMatch = trimmed.match(/^([a-zA-Z0-9_]+)\{"?(.+?)"?\}$/);
+  const diamondMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\{"?(.+?)"?\}$/);
   if (diamondMatch) return { id: diamondMatch[1], label: diamondMatch[2], shape: 'diamond' };
 
-  const rectMatch = trimmed.match(/^([a-zA-Z0-9_]+)\["?(.+?)"?\]$/);
+  const rectMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\["?(.+?)"?\]$/);
   if (rectMatch) return { id: rectMatch[1], label: rectMatch[2], shape: 'rect' };
 
-  const roundMatch = trimmed.match(/^([a-zA-Z0-9_]+)\("?(.+?)"?\)$/);
+  const roundMatch = trimmed.match(/^([a-zA-Z0-9_-]+)\("?(.+?)"?\)$/);
   if (roundMatch) return { id: roundMatch[1], label: roundMatch[2], shape: 'pill' };
 
-  const idOnly = trimmed.match(/^([a-zA-Z0-9_]+)$/);
+  const idOnly = trimmed.match(/^([a-zA-Z0-9_-]+)$/);
   if (idOnly) return { id: idOnly[1] };
 
   return null;
@@ -955,9 +959,18 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
   const laidOutNodes = autoLayoutNodes(direction, rawNodes, edges);
 
   const restoredNodes = laidOutNodes.map((node) => {
-    const saved = persistedMeta?.n?.[node.id];
+    const saved =
+      persistedMeta?.n && Object.prototype.hasOwnProperty.call(persistedMeta.n, node.id)
+        ? persistedMeta.n[node.id]
+        : undefined;
     const styleColor = styleColors.get(node.id);
-    if (Array.isArray(saved) && typeof saved[0] === 'number' && typeof saved[1] === 'number') {
+    if (
+      Array.isArray(saved) &&
+      typeof saved[0] === 'number' &&
+      Number.isFinite(saved[0]) &&
+      typeof saved[1] === 'number' &&
+      Number.isFinite(saved[1])
+    ) {
       return {
         ...node,
         x: saved[0],
@@ -969,7 +982,11 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
   });
 
   const restoredEdges = edges.map((edge, idx) => {
-    const customRouting = persistedMeta?.e?.[`${idx}:${edge.from}->${edge.to}`];
+    const key = `${idx}:${edge.from}->${edge.to}`;
+    const customRouting =
+      persistedMeta?.e && Object.prototype.hasOwnProperty.call(persistedMeta.e, key)
+        ? persistedMeta.e[key]
+        : undefined;
     return {
       ...edge,
       routing: customRouting || edgeRouting,

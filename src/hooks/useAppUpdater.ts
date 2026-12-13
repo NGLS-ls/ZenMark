@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   UpdateCheckResult,
   UpdateProgressPayload,
@@ -40,9 +40,11 @@ export function useAppUpdater(onNotify?: (msg: string) => void): AppUpdaterContr
   const [progress, setProgress] = useState<UpdateProgressPayload | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const checkSeqRef = useRef(0);
 
   const checkNow = useCallback(async (options?: { silent?: boolean }) => {
     const silent = Boolean(options?.silent);
+    const seq = ++checkSeqRef.current;
     setChecking(true);
     if (!silent) {
       setErrorMessage(null);
@@ -50,6 +52,7 @@ export function useAppUpdater(onNotify?: (msg: string) => void): AppUpdaterContr
     }
     try {
       const result = await checkAppUpdate();
+      if (seq !== checkSeqRef.current) return;
       setUpdateInfo(result);
       setSettings((prev) =>
         prev
@@ -73,13 +76,16 @@ export function useAppUpdater(onNotify?: (msg: string) => void): AppUpdaterContr
         setErrorMessage(null);
       }
     } catch (err) {
+      if (seq !== checkSeqRef.current) return;
       if (!silent) {
         // Clear stale auth_required flag when a network error occurs to avoid contradictory banners
-        setUpdateInfo((prev) => (prev ? { ...prev, auth_required: false } : null));
+        setUpdateInfo((prev) => (prev ? { ...prev, auth_required: false, status: 'error' } : null));
         setErrorMessage(`检查更新失败：${formatErrorChain(err)}`);
       }
     } finally {
-      setChecking(false);
+      if (seq === checkSeqRef.current) {
+        setChecking(false);
+      }
     }
   }, []);
 

@@ -60,17 +60,23 @@ export function formatKeyboardEvent(event: {
   if (event.altKey) parts.push('Alt');
   if (event.shiftKey) parts.push('Shift');
   const mainKey = normalizeKeyName(event.key);
-  if (parts.length === 0 && mainKey.length === 1) {
-    return null; // Require at least one modifier for single printable keys
+  if (parts.length === 0 && (mainKey.length === 1 || mainKey === 'Space')) {
+    return null; // Require at least one modifier for printable keys & Space
+  }
+  if (parts.length === 1 && parts[0] === 'Shift' && mainKey.length === 1) {
+    return null; // Do not hijack Shift+<letter> normal typing
   }
   parts.push(mainKey);
   return parts.join('+');
 }
 
-export function normalizeShortcutString(combo: string): string {
-  const raw = combo
+export function normalizeShortcutString(combo?: string | null): string {
+  if (typeof combo !== 'string' || !combo.trim()) return '';
+  // Preserve literal '+' key (e.g. "Ctrl++") before splitting on '+'
+  const sentinel = combo.trim().replace(/\+\s*\+$/, '+__PLUS__');
+  const raw = sentinel
     .split('+')
-    .map((p) => p.trim())
+    .map((p) => (p.trim() === '__PLUS__' ? '+' : p.trim()))
     .filter(Boolean);
   const hasCtrl = raw.some((p) => p.toLowerCase() === 'ctrl' || p.toLowerCase() === 'cmd' || p.toLowerCase() === 'meta');
   const hasAlt = raw.some((p) => p.toLowerCase() === 'alt' || p.toLowerCase() === 'option');

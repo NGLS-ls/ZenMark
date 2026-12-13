@@ -2,8 +2,6 @@ name: CD — Release Android APK & Windows Setup Installer
 
 on:
   push:
-    branches:
-      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -14,7 +12,11 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   quality-gate:
@@ -57,7 +59,9 @@ jobs:
             $json = ($pkg | ConvertTo-Json -Depth 10) + "`n"
             [System.IO.File]::WriteAllText((Resolve-Path "package.json"), $json, (New-Object System.Text.UTF8Encoding($false)))
           }
-      - name: Build web assets
+      - name: Build web assets for Electron (no PWA Service Worker)
+        env:
+          BUILD_TARGET: electron
         run: npm run build
       - name: Package Windows NSIS Installer EXE (with .md association & Uninstaller)
         run: npx --yes electron-builder@26.18.0 --win nsis --publish never --config electron-builder.yml
@@ -154,29 +158,40 @@ jobs:
           elif [[ -n "${INPUT_TAG}" ]]; then
             TAG="${INPUT_TAG}"
           fi
+          if [[ ! "${TAG}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            TAG=$(node -p "require('./package.json').version")
+          fi
           if [[ "${TAG}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
-            VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
-            CODE=$(( ${BASH_REMATCH[1]} * 10000 + ${BASH_REMATCH[2]} * 100 + ${BASH_REMATCH[3]} ))
+            MAJ=$((10#${BASH_REMATCH[1]}))
+            MIN=$((10#${BASH_REMATCH[2]}))
+            PAT=$((10#${BASH_REMATCH[3]}))
+            VER="${MAJ}.${MIN}.${PAT}${BASH_REMATCH[4]}"
+            CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
             echo "Syncing package.json version to ${VER} (versionCode=${CODE})"
-            node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version='${VER}'; fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
+            VER_VAL="${VER}" node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); p.version=process.env.VER_VAL; fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
             echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
             echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
           else
-            VER=$(node -p "require('./package.json').version")
-            echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
-            echo "version_code=10000" >> "$GITHUB_OUTPUT"
+            echo "::error::Invalid version string: ${TAG}"
+            exit 1
           fi
-      - name: Build web bundle
+      - name: Build web bundle for Capacitor Android (no Workbox SW conflict)
+        env:
+          BUILD_TARGET: capacitor
         run: npm run build
       - name: Sync Capacitor Android project
+        env:
+          VERSION_CODE: ${{ steps.sync_ver.outputs.version_code }}
+          VERSION_NAME: ${{ steps.sync_ver.outputs.version_name }}
         run: |
-          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-save @capacitor/core@7.4.3 @capacitor/cli@7.4.3 @capacitor/android@7.4.3
           npx cap add android
-          sed -i -E "s/versionCode [0-9]+/versionCode ${{ steps.sync_ver.outputs.version_code }}/" android/app/build.gradle
-          sed -i -E "s/versionName \"[^\"]+\"/versionName \"${{ steps.sync_ver.outputs.version_name }}\"/" android/app/build.gradle
+          sed -i -E "s/versionCode [0-9]+/versionCode ${VERSION_CODE}/" android/app/build.gradle
+          sed -i -E "s/versionName \"[^\"]+\"/versionName \"${VERSION_NAME}\"/" android/app/build.gradle
           npx cap sync android
       - name: Build signed Release APK or Debug APK
         env:
+          VERSION_NAME: ${{ steps.sync_ver.outputs.version_name }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -185,6 +200,11 @@ jobs:
           mkdir -p release-apk
           cd android
           chmod +x gradlew
+          SIGNING_PROPS="$(pwd)/signing.ephemeral.properties"
+          cleanup_secrets() {
+            rm -f app/release.keystore "$SIGNING_PROPS"
+          }
+          trap cleanup_secrets EXIT
           run_gradle() {
             for attempt in 1 2 3; do
               echo "Running Gradle (attempt ${attempt}/3)..."
@@ -201,16 +221,35 @@ jobs:
               echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD is missing."
               exit 1
             fi
+            umask 077
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > app/release.keystore
             keytool -list -keystore app/release.keystore -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" > /dev/null
-            run_gradle assembleRelease \
-              -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
-              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
-              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
-              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD" \
-              -Pandroid.injected.signing.v1-enabled=true \
-              -Pandroid.injected.signing.v2-enabled=true
-            rm -f app/release.keystore
+            # Inject signing properties via init script reading env vars (never exposing secrets in /proc/cmdline)
+            cat << 'INIT_EOF' > "$SIGNING_PROPS"
+            gradle.projectsEvaluated {
+              def appProj = rootProject.findProject(':app')
+              if (appProj != null) {
+                appProj.extensions.configure('android') { ext ->
+                  ext.signingConfigs {
+                    ciRelease {
+                      storeFile file(System.getenv('CI_KEYSTORE_PATH'))
+                      storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                      keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                      keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+                      v1SigningEnabled true
+                      v2SigningEnabled true
+                    }
+                  }
+                  ext.buildTypes {
+                    release {
+                      signingConfig ext.signingConfigs.ciRelease
+                    }
+                  }
+                }
+              }
+            }
+            INIT_EOF
+            CI_KEYSTORE_PATH="$(pwd)/app/release.keystore" run_gradle assembleRelease --init-script "$SIGNING_PROPS"
             APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
             if [ -z "$APK_FILE" ]; then
               echo "::error::Signed release APK not found (only unsigned APK produced)."
@@ -218,12 +257,12 @@ jobs:
             fi
             APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
             "$APKSIGNER" verify --print-certs "$APK_FILE"
-            cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Release.apk"
+            cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${VERSION_NAME}-Release.apk"
           else
             echo "::warning::ANDROID_KEYSTORE_BASE64 not configured — falling back to ephemeral Debug keystore (will cause signature conflict on in-place upgrade)."
             run_gradle assembleDebug
             APK_FILE=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
-            cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${{ steps.sync_ver.outputs.version_name }}-Debug.apk"
+            cp "$APK_FILE" "../release-apk/MoJian-Markdown-Android-${VERSION_NAME}-Debug.apk"
           fi
           cd ../release-apk
           sha256sum *.apk > SHA256SUMS-android.txt
@@ -237,6 +276,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: [build-windows-setup-exe, build-android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest

@@ -95,9 +95,21 @@ export const DEFAULT_CUSTOM_THEME: CustomThemePalette = {
 };
 
 function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '');
-  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
-  const num = parseInt(full, 16);
+  const clean = String(hex || '').trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{3,8}$/.test(clean)) return [255, 255, 255];
+  let rgbHex = clean;
+  if (clean.length === 3 || clean.length === 4) {
+    rgbHex = clean
+      .slice(0, 3)
+      .split('')
+      .map((c) => c + c)
+      .join('');
+  } else if (clean.length === 6 || clean.length === 8) {
+    rgbHex = clean.slice(0, 6);
+  } else {
+    return [255, 255, 255];
+  }
+  const num = parseInt(rgbHex, 16);
   if (Number.isNaN(num)) return [255, 255, 255];
   return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
 }
@@ -182,8 +194,13 @@ export function applyThemeToDocument(
   return active;
 }
 
-export function getPairedThemeForMode(currentThemeId: string, nextMode: ColorMode): string {
-  const current = THEME_PRESETS.find((t) => t.id === currentThemeId);
+export function getPairedThemeForMode(
+  currentThemeId: string,
+  nextMode: ColorMode,
+  extraThemes: ThemePreset[] = []
+): string {
+  if (currentThemeId === 'custom') return 'custom';
+  const current = [...THEME_PRESETS, ...extraThemes].find((t) => t.id === currentThemeId);
   if (current && current.mode === nextMode) return current.id;
   return nextMode === 'dark' ? 'obsidian-dark' : 'minimal-light';
 }

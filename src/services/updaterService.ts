@@ -134,10 +134,12 @@ export async function saveUpdaterSettings(
       localStorage.removeItem(WEB_TOKEN_KEY);
       sessionStorage.removeItem(WEB_TOKEN_KEY);
     } else if (payload.github_token && payload.github_token.trim()) {
-      localStorage.setItem(WEB_TOKEN_KEY, payload.github_token.trim());
+      // Keep PAT scoped to sessionStorage on Web/Android instead of persisting indefinitely in localStorage
+      sessionStorage.setItem(WEB_TOKEN_KEY, payload.github_token.trim());
+      localStorage.removeItem(WEB_TOKEN_KEY);
     }
   } catch {
-    // Ignore storage quota errors
+    throw new Error('浏览器存储受限，无法保存更新仓库配置');
   }
   return getUpdaterSettings();
 }
@@ -202,6 +204,7 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
         tag_name: null,
         has_update: false,
         auth_required: true,
+        status: 'auth_required',
         has_token: hasToken,
         repo,
         platform,
@@ -225,6 +228,7 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
         tag_name: null,
         has_update: false,
         auth_required: !rateLimited,
+        status: rateLimited ? 'rate_limited' : 'auth_required',
         has_token: hasToken,
         repo,
         platform,
@@ -249,6 +253,7 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
       tag_name: null,
       has_update: false,
       auth_required: !hasToken && !emptyPublicRepo,
+      status: !hasToken && !emptyPublicRepo ? 'auth_required' : 'error',
       has_token: hasToken,
       repo,
       platform,
@@ -281,6 +286,7 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
     tag_name: tagName || null,
     has_update: hasUpdate,
     auth_required: false,
+    status: hasUpdate ? 'update_available' : 'up_to_date',
     has_token: hasToken,
     repo,
     platform,
@@ -297,7 +303,7 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
       ? primaryAsset
         ? platform === 'android'
           ? `发现新版本 v${latestVersion}，可立即下载新版 APK 安装覆盖升级。`
-          : `发现新版本 v${latestVersion}，可点击下载便携安装包或前往 Release 页。`
+          : `发现新版本 v${latestVersion}，可点击下载 Windows 安装包或前往 Release 页。`
         : `发现新版本 v${latestVersion}，请前往 Release 页面下载对应平台安装包。`
       : `当前 v${currentVersion} 已是最新版本。`,
   };
