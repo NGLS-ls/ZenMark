@@ -200,9 +200,14 @@ jobs:
           mkdir -p release-apk
           cd android
           chmod +x gradlew
-          SIGNING_PROPS="$(pwd)/signing.ephemeral.properties"
+          ORIG_GRADLE_PROPS="$(mktemp)"
+          cp gradle.properties "$ORIG_GRADLE_PROPS"
           cleanup_secrets() {
-            rm -f app/release.keystore "$SIGNING_PROPS"
+            if [ -f "$ORIG_GRADLE_PROPS" ]; then
+              cp "$ORIG_GRADLE_PROPS" gradle.properties
+              rm -f "$ORIG_GRADLE_PROPS"
+            fi
+            rm -f app/release.keystore
           }
           trap cleanup_secrets EXIT
           run_gradle() {
@@ -224,32 +229,24 @@ jobs:
             umask 077
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > app/release.keystore
             keytool -list -keystore app/release.keystore -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" > /dev/null
-            # Inject signing properties via init script reading env vars (never exposing secrets in /proc/cmdline)
-            cat << 'INIT_EOF' > "$SIGNING_PROPS"
-            gradle.projectsEvaluated {
-              def appProj = rootProject.findProject(':app')
-              if (appProj != null) {
-                appProj.extensions.configure('android') { ext ->
-                  ext.signingConfigs {
-                    ciRelease {
-                      storeFile file(System.getenv('CI_KEYSTORE_PATH'))
-                      storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
-                      keyAlias System.getenv('ANDROID_KEY_ALIAS')
-                      keyPassword System.getenv('ANDROID_KEY_PASSWORD')
-                      v1SigningEnabled true
-                      v2SigningEnabled true
-                    }
-                  }
-                  ext.buildTypes {
-                    release {
-                      signingConfig ext.signingConfigs.ciRelease
-                    }
-                  }
-                }
-              }
-            }
-            INIT_EOF
-            CI_KEYSTORE_PATH="$(pwd)/app/release.keystore" run_gradle assembleRelease --init-script "$SIGNING_PROPS"
+            # Inject AGP signing properties via ephemeral android/gradle.properties (restored on EXIT; never exposes secrets in /proc/cmdline)
+            CI_KEYSTORE_PATH="$(pwd)/app/release.keystore" node -e '
+              const fs = require("fs");
+              const esc = (v) => String(v || "").replace(/\\/g, "\\\\").replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/^\s/, (m) => "\\" + m);
+              const lines = [
+                "",
+                "android.injected.signing.store.file=" + esc(process.env.CI_KEYSTORE_PATH),
+                "android.injected.signing.store.password=" + esc(process.env.ANDROID_KEYSTORE_PASSWORD),
+                "android.injected.signing.key.alias=" + esc(process.env.ANDROID_KEY_ALIAS),
+                "android.injected.signing.key.password=" + esc(process.env.ANDROID_KEY_PASSWORD),
+                "android.injected.signing.v1-enabled=true",
+                "android.injected.signing.v2-enabled=true",
+                "",
+              ].join("\n");
+              fs.appendFileSync("gradle.properties", lines, "utf8");
+            '
+            chmod 600 gradle.properties
+            run_gradle assembleRelease
             APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
             if [ -z "$APK_FILE" ]; then
               echo "::error::Signed release APK not found (only unsigned APK produced)."
