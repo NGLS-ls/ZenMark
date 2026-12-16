@@ -20,6 +20,7 @@ import {
   Printer,
   Quote,
   Search,
+  ShieldCheck,
   Sigma,
   Sparkles,
   Strikethrough,
@@ -310,6 +311,17 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = React.memo(({
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => onCommand('totp')}
+            aria-label="插入身份验证器"
+            title="插入身份验证器 (2FA 动态验证码)"
+            className="min-w-[30px] min-h-[30px] flex items-center justify-center rounded-md transition-colors cursor-pointer hover:opacity-80"
+            style={{ color: 'var(--md-text)' }}
+          >
+            <ShieldCheck className="w-4 h-4" />
+          </button>
 
           <span
             className="h-4 w-px mx-1.5 shrink-0"

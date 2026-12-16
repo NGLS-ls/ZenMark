@@ -1,5 +1,12 @@
 import React from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Columns3,
   Copy,
   ExternalLink,
@@ -7,10 +14,14 @@ import {
   Pencil,
   Plus,
   Rows3,
+  SlidersHorizontal,
+  TableCellsMerge,
+  TableCellsSplit,
   Trash2,
   Unlink,
   X,
 } from 'lucide-react';
+import type { ActiveTableInfo, TableAlign } from '../../utils/tableActions';
 
 export interface SlashMenuItem {
   id: string;
@@ -110,16 +121,38 @@ export const LinkActionBar: React.FC<LinkActionBarProps> = ({
 );
 
 interface TableActionBarProps {
+  tableInfo: ActiveTableInfo;
+  onSetAlign: (align: TableAlign) => void;
+  onMergeCells: () => void;
+  onSplitCell: () => void;
+  onAddRowBefore: () => void;
   onAddRowAfter: () => void;
+  onAddColumnBefore: () => void;
   onAddColumnAfter: () => void;
+  onMoveRowUp: () => void;
+  onMoveRowDown: () => void;
+  onMoveColLeft: () => void;
+  onMoveColRight: () => void;
+  onEqualizeWidths: () => void;
   onDeleteRow: () => void;
   onDeleteColumn: () => void;
   onDeleteTable: () => void;
 }
 
 export const TableActionBar: React.FC<TableActionBarProps> = ({
+  tableInfo,
+  onSetAlign,
+  onMergeCells,
+  onSplitCell,
+  onAddRowBefore,
   onAddRowAfter,
+  onAddColumnBefore,
   onAddColumnAfter,
+  onMoveRowUp,
+  onMoveRowDown,
+  onMoveColLeft,
+  onMoveColRight,
+  onEqualizeWidths,
   onDeleteRow,
   onDeleteColumn,
   onDeleteTable,
@@ -127,19 +160,87 @@ export const TableActionBar: React.FC<TableActionBarProps> = ({
   <div
     role="toolbar"
     aria-label="表格快捷编辑栏"
-    className="flex items-center gap-1.5 px-4 py-1.5 text-xs overflow-x-auto shrink-0 no-print"
+    className="flex items-center gap-1.5 px-3 sm:px-4 py-1.5 text-xs overflow-x-auto shrink-0 no-print"
     style={{
       backgroundColor: 'var(--md-surface)',
       borderBottom: '1px solid var(--md-border)',
     }}
   >
-    <span className="font-medium mr-1 whitespace-nowrap" style={{ color: 'var(--md-muted)' }}>
-      表格操作：
-    </span>
+    {/* Column Horizontal Alignment Group */}
+    <div
+      className="inline-flex items-center rounded-md p-0.5 shrink-0"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+      role="group"
+      aria-label="列文字对齐"
+    >
+      {(
+        [
+          { id: 'left', label: '左对齐', icon: <AlignLeft className="w-3.5 h-3.5" /> },
+          { id: 'center', label: '居中对齐', icon: <AlignCenter className="w-3.5 h-3.5" /> },
+          { id: 'right', label: '右对齐', icon: <AlignRight className="w-3.5 h-3.5" /> },
+        ] as const
+      ).map((item) => {
+        const active = tableInfo.align === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            title={item.label}
+            aria-label={item.label}
+            aria-pressed={active}
+            onClick={() => onSetAlign(item.id)}
+            className="p-1 rounded cursor-pointer transition-colors"
+            style={{
+              backgroundColor: active ? 'var(--md-accent)' : 'transparent',
+              color: active ? '#FFFFFF' : 'var(--md-text)',
+            }}
+          >
+            {item.icon}
+          </button>
+        );
+      })}
+    </div>
+
+    {/* Merge / Split Cells */}
+    <button
+      type="button"
+      disabled={!tableInfo.canMerge}
+      onClick={onMergeCells}
+      title="合并选中单元格（拖选多个单元格后启用）"
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-35 shrink-0"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+    >
+      <TableCellsMerge className="w-3.5 h-3.5" />
+      合并
+    </button>
+    <button
+      type="button"
+      disabled={!tableInfo.canSplit}
+      onClick={onSplitCell}
+      title="拆分当前合并单元格"
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap disabled:opacity-35 shrink-0"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+    >
+      <TableCellsSplit className="w-3.5 h-3.5" />
+      拆分
+    </button>
+
+    <span className="h-4 w-px shrink-0" style={{ backgroundColor: 'var(--md-border)' }} aria-hidden="true" />
+
+    {/* Row / Column Insert */}
+    <button
+      type="button"
+      onClick={onAddRowBefore}
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0 md:hidden"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+    >
+      <Rows3 className="w-3.5 h-3.5" />
+      上插行
+    </button>
     <button
       type="button"
       onClick={onAddRowAfter}
-      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
       style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
     >
       <Rows3 className="w-3.5 h-3.5" />
@@ -147,33 +248,103 @@ export const TableActionBar: React.FC<TableActionBarProps> = ({
     </button>
     <button
       type="button"
+      onClick={onAddColumnBefore}
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0 md:hidden"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+    >
+      <Columns3 className="w-3.5 h-3.5" />
+      左插列
+    </button>
+    <button
+      type="button"
       onClick={onAddColumnAfter}
-      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
       style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
     >
       <Columns3 className="w-3.5 h-3.5" />
       右侧插列
     </button>
+
+    {/* Row / Col Reorder Buttons (touch-friendly on mobile + quick clicks on desktop) */}
+    <div
+      className="inline-flex items-center rounded-md p-0.5 shrink-0"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+      role="group"
+      aria-label="行列移位"
+    >
+      <button
+        type="button"
+        disabled={!tableInfo.canMoveRowUp}
+        onClick={onMoveRowUp}
+        title="当前行上移"
+        aria-label="当前行上移"
+        className="p-1 rounded cursor-pointer disabled:opacity-30"
+      >
+        <ArrowUp className="w-3.5 h-3.5" />
+      </button>
+      <button
+        type="button"
+        disabled={!tableInfo.canMoveRowDown}
+        onClick={onMoveRowDown}
+        title="当前行下移"
+        aria-label="当前行下移"
+        className="p-1 rounded cursor-pointer disabled:opacity-30"
+      >
+        <ArrowDown className="w-3.5 h-3.5" />
+      </button>
+      <button
+        type="button"
+        disabled={!tableInfo.canMoveColLeft}
+        onClick={onMoveColLeft}
+        title="当前列左移"
+        aria-label="当前列左移"
+        className="p-1 rounded cursor-pointer disabled:opacity-30"
+      >
+        <ArrowLeft className="w-3.5 h-3.5" />
+      </button>
+      <button
+        type="button"
+        disabled={!tableInfo.canMoveColRight}
+        onClick={onMoveColRight}
+        title="当前列右移"
+        aria-label="当前列右移"
+        className="p-1 rounded cursor-pointer disabled:opacity-30"
+      >
+        <ArrowRight className="w-3.5 h-3.5" />
+      </button>
+    </div>
+
+    <button
+      type="button"
+      onClick={onEqualizeWidths}
+      title="重置并均分所有列宽（拖拽列竖线可自由调节，双击自适应）"
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
+      style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
+    >
+      <SlidersHorizontal className="w-3.5 h-3.5" />
+      均分列宽
+    </button>
+
     <button
       type="button"
       onClick={onDeleteRow}
-      className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+      className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
       style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
     >
-      删除当前行
+      删行
     </button>
     <button
       type="button"
       onClick={onDeleteColumn}
-      className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap"
+      className="px-2 py-1 rounded-md cursor-pointer whitespace-nowrap shrink-0"
       style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
     >
-      删除当前列
+      删列
     </button>
     <button
       type="button"
       onClick={onDeleteTable}
-      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-red-600 dark:text-red-400 cursor-pointer whitespace-nowrap ml-auto"
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-red-600 dark:text-red-400 cursor-pointer whitespace-nowrap ml-auto shrink-0"
       style={{ backgroundColor: 'var(--md-bg)', border: '1px solid var(--md-border)' }}
     >
       <Trash2 className="w-3.5 h-3.5" />

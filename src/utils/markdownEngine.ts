@@ -14,6 +14,7 @@ import {
   replaceTokensOutsideTags,
   sanitizeMarkdownHtml,
 } from './sanitizeHtml';
+import { parseTotpDeclaration } from './totpUtils';
 
 export { computeDocStats, extractHeadings, slugifyHeading };
 
@@ -75,6 +76,28 @@ function preprocessMath(markdown: string): {
     codeMasks.set(key, match);
     return key;
   });
+
+  // Strip mojian-table metadata comments cleanly before HTML export
+  working = working.replace(/<!--\s*mojian-table:\s*\{[^\n]*?\}\s*-->/g, '');
+
+  // Redact inline TOTP declarations so raw 2FA secrets NEVER leak into exported HTML or printed PDF
+  working = working.replace(/\{\{\s*totp\s*:[^}\n]+\}\}/gi, (raw) => {
+    const spec = parseTotpDeclaration(raw);
+    const badgeText = spec.label ? `[2FA: ${spec.label}]` : '[2FA 身份验证器]';
+    return store(
+      `<span class="md-totp-redacted" style="display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:0.85em;border:1px solid var(--md-border);background:var(--md-surface);color:var(--md-muted);">${escapeHtml(badgeText)}</span>`,
+      badgeText
+    );
+  });
+
+  // Preserve merged HTML <table> blocks safely in HTML export / print output
+  working = working.replace(
+    /(^|\n)[ \t]*(<table\b[\s\S]*?<\/table>)[ \t]*(?=\n|$)/gi,
+    (_m, lead: string, tableHtml: string) => {
+      const safeTable = sanitizeMarkdownHtml(tableHtml);
+      return `${lead}\n\n${store(safeTable, '')}\n\n`;
+    }
+  );
 
   // Block math $$ ... $$
   working = working.replace(/\$\$([\s\S]+?)\$\$/g, (raw, expr: string) => {

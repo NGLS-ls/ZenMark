@@ -11,10 +11,7 @@ import { useEditor, EditorContent } from '@tiptap/react';
 import { EditorState } from '@tiptap/pm/state';
 import { DOMParser as ProseMirrorDOMParser } from '@tiptap/pm/model';
 import StarterKit from '@tiptap/starter-kit';
-import { Table } from '@tiptap/extension-table';
 import TableRow from '@tiptap/extension-table-row';
-import TableCell from '@tiptap/extension-table-cell';
-import TableHeader from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
@@ -26,9 +23,16 @@ import Highlight from '@tiptap/extension-highlight';
 import { ReactNodeViewRenderer } from '@tiptap/react';
 import { common, createLowlight } from 'lowlight';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  ArrowDown,
   ArrowDownToLine,
+  ArrowLeft,
   ArrowLeftToLine,
+  ArrowRight,
   ArrowRightToLine,
+  ArrowUp,
   ArrowUpToLine,
   Bold,
   CalendarClock,
@@ -61,10 +65,14 @@ import {
   Rows3,
   Scissors,
   Search,
+  ShieldCheck,
   Sigma,
+  SlidersHorizontal,
   Sparkles,
   Strikethrough,
   Table2,
+  TableCellsMerge,
+  TableCellsSplit,
   Trash2,
   Unlink,
 } from 'lucide-react';
@@ -87,13 +95,33 @@ import {
   MathBlockExtension,
   MermaidBlockExtension,
 } from './editor/CustomNodes';
-import { ImageInsertModal, LinkEditModal } from './editor/EditorMediaModals';
+import { ImageInsertModal, LinkEditModal, TotpInsertModal } from './editor/EditorMediaModals';
 import {
   LinkActionBar,
   SlashCommandModal,
   TableActionBar,
   type SlashMenuItem,
 } from './editor/EditorOverlayBars';
+import {
+  CustomTable,
+  CustomTableCell,
+  CustomTableHeader,
+} from './editor/TableExtensions';
+import { TableHandlesOverlay } from './editor/TableHandlesOverlay';
+import { TotpTokenExtension } from './editor/TotpNodeView';
+import {
+  EMPTY_TABLE_INFO,
+  clearSelectedTableCells,
+  duplicateTableColumnByIndex,
+  duplicateTableRowByIndex,
+  equalizeTableColumnWidths,
+  getActiveTableInfo,
+  insertDefaultCenteredTable,
+  moveActiveColumn,
+  moveActiveRow,
+  setActiveColumnAlignment,
+  type ActiveTableInfo,
+} from '../utils/tableActions';
 
 const lowlight = createLowlight(common);
 
@@ -179,7 +207,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const [slashOpen, setSlashOpen] = useState(false);
     const [slashQuery, setSlashQuery] = useState('');
     const [slashIndex, setSlashIndex] = useState(0);
-    const [inTable, setInTable] = useState(false);
+    const [tableInfo, setTableInfo] = useState<ActiveTableInfo>(EMPTY_TABLE_INFO);
     const [activeLink, setActiveLink] = useState<{ href: string; fromMark: boolean } | null>(null);
     const [ctrlLinkMode, setCtrlLinkMode] = useState(false);
 
@@ -188,6 +216,9 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const [imageUrlInput, setImageUrlInput] = useState('');
     const [imageAltInput, setImageAltInput] = useState('');
     const [imageBusy, setImageBusy] = useState(false);
+
+    // Insert TOTP Authenticator modal state
+    const [totpModalOpen, setTotpModalOpen] = useState(false);
 
     // Edit / Insert Link modal state
     const [linkModalOpen, setLinkModalOpen] = useState(false);
@@ -262,8 +293,9 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const emitFormatState = useCallback(
       (ed: ReturnType<typeof useEditor>) => {
         if (!ed) return;
-        const nextTable = ed.isActive('table');
-        setInTable(nextTable);
+        const nextTableInfo = getActiveTableInfo(ed);
+        setTableInfo(nextTableInfo);
+        const nextTable = nextTableInfo.inTable;
         detectActiveLink(ed);
         const nextFormat: ActiveFormatState = {
           h1: ed.isActive('heading', { level: 1 }),
@@ -339,10 +371,10 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           heading: { levels: [1, 2, 3, 4, 5, 6] },
         }),
         CustomCodeBlock,
-        Table.configure({ resizable: true }),
+        CustomTable,
         TableRow,
-        TableHeader,
-        TableCell,
+        CustomTableHeader,
+        CustomTableCell,
         TaskList,
         TaskItem.configure({ nested: true }),
         Link.configure({
@@ -372,6 +404,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         MermaidBlockExtension,
         MathBlockExtension,
         InlineMathExtension,
+        TotpTokenExtension,
       ],
       content: markdownToEditorHtml(markdown),
       editorProps: {
@@ -774,13 +807,10 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
               .run();
             break;
           case 'table':
-            chain
-              .insertTable({
-                rows: payload?.rows || 3,
-                cols: payload?.cols || 3,
-                withHeaderRow: true,
-              })
-              .run();
+            insertDefaultCenteredTable(editor, payload?.rows || 3, payload?.cols || 3);
+            break;
+          case 'totp':
+            setTotpModalOpen(true);
             break;
         }
       },
@@ -910,6 +940,15 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           category: '图表与公式',
           icon: <Sigma className="w-4 h-4" />,
           run: () => runCommand('mathBlock'),
+        },
+        {
+          id: 'slash-totp',
+          title: '身份验证器 (2FA 动态验证码)',
+          description: '离线校验 Base32 / otpauth 密钥并实时刷新动态验证码，支持表格内使用',
+          keywords: ['totp', '2fa', 'otp', 'auth', '身份验证器', '验证码', '令牌', '动态口令'],
+          category: '基础排版',
+          icon: <ShieldCheck className="w-4 h-4" />,
+          run: () => runCommand('totp'),
         },
       ];
 
@@ -1336,6 +1375,69 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
               { type: 'separator', id: 'sep-tbl-1' },
               {
                 type: 'action',
+                id: 'tbl-align-sub',
+                label: '列文字对齐',
+                icon: <AlignCenter className="w-3.5 h-3.5" />,
+                children: [
+                  {
+                    type: 'action',
+                    id: 'tbl-align-left',
+                    label: '左对齐',
+                    icon: <AlignLeft className="w-3.5 h-3.5" />,
+                    onClick: () => setActiveColumnAlignment(editor, 'left'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-align-center',
+                    label: '居中对齐',
+                    icon: <AlignCenter className="w-3.5 h-3.5" />,
+                    onClick: () => setActiveColumnAlignment(editor, 'center'),
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-align-right',
+                    label: '右对齐',
+                    icon: <AlignRight className="w-3.5 h-3.5" />,
+                    onClick: () => setActiveColumnAlignment(editor, 'right'),
+                  },
+                ],
+              },
+              {
+                type: 'action',
+                id: 'tbl-merge',
+                label: '合并选中单元格',
+                disabled: !editor.can().mergeCells(),
+                icon: <TableCellsMerge className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().mergeCells().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-split',
+                label: '拆分单元格',
+                disabled: !editor.can().splitCell(),
+                icon: <TableCellsSplit className="w-3.5 h-3.5" />,
+                onClick: () => editor.chain().focus().splitCell().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-equalize',
+                label: '均分 / 重置列宽',
+                icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
+                onClick: () => {
+                  equalizeTableColumnWidths(editor);
+                  onNotify?.('已重置并均分列宽');
+                },
+              },
+              {
+                type: 'action',
+                id: 'tbl-ins-totp',
+                label: '在单元格插入身份验证器',
+                icon: <ShieldCheck className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('totp'),
+              },
+              { type: 'separator', id: 'sep-tbl-1b' },
+              {
+                type: 'action',
                 id: 'tbl-row-before',
                 label: '在上方插入行',
                 icon: <ArrowUpToLine className="w-3.5 h-3.5" />,
@@ -1361,6 +1463,80 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                 label: '在右侧插入列',
                 icon: <ArrowRightToLine className="w-3.5 h-3.5" />,
                 onClick: () => editor.chain().focus().addColumnAfter().run(),
+              },
+              {
+                type: 'action',
+                id: 'tbl-reorder-sub',
+                label: '行/列顺序与复制',
+                icon: <Copy className="w-3.5 h-3.5" />,
+                children: [
+                  {
+                    type: 'action',
+                    id: 'tbl-move-row-up',
+                    label: '当前行上移',
+                    disabled: !getActiveTableInfo(editor).canMoveRowUp,
+                    icon: <ArrowUp className="w-3.5 h-3.5" />,
+                    onClick: () => moveActiveRow(editor, -1),
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-move-row-down',
+                    label: '当前行下移',
+                    disabled: !getActiveTableInfo(editor).canMoveRowDown,
+                    icon: <ArrowDown className="w-3.5 h-3.5" />,
+                    onClick: () => moveActiveRow(editor, 1),
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-move-col-left',
+                    label: '当前列左移',
+                    disabled: !getActiveTableInfo(editor).canMoveColLeft,
+                    icon: <ArrowLeft className="w-3.5 h-3.5" />,
+                    onClick: () => moveActiveColumn(editor, -1),
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-move-col-right',
+                    label: '当前列右移',
+                    disabled: !getActiveTableInfo(editor).canMoveColRight,
+                    icon: <ArrowRight className="w-3.5 h-3.5" />,
+                    onClick: () => moveActiveColumn(editor, 1),
+                  },
+                  { type: 'separator', id: 'sep-tbl-dup' },
+                  {
+                    type: 'action',
+                    id: 'tbl-dup-row',
+                    label: '复制当前行',
+                    icon: <Copy className="w-3.5 h-3.5" />,
+                    onClick: () => {
+                      const info = getActiveTableInfo(editor);
+                      if (info.tablePos !== null) {
+                        const ok = duplicateTableRowByIndex(editor, info.tablePos, info.rowIndex);
+                        if (!ok) onNotify?.('含跨行合并单元格时暂不支持复制整行');
+                      }
+                    },
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-dup-col',
+                    label: '复制当前列',
+                    icon: <Copy className="w-3.5 h-3.5" />,
+                    onClick: () => {
+                      const info = getActiveTableInfo(editor);
+                      if (info.tablePos !== null) {
+                        const ok = duplicateTableColumnByIndex(editor, info.tablePos, info.colIndex);
+                        if (!ok) onNotify?.('含跨列合并单元格时暂不支持复制整列');
+                      }
+                    },
+                  },
+                  {
+                    type: 'action',
+                    id: 'tbl-clear-cells',
+                    label: '清空选中单元格',
+                    icon: <Eraser className="w-3.5 h-3.5" />,
+                    onClick: () => clearSelectedTableCells(editor),
+                  },
+                ],
               },
               { type: 'separator', id: 'sep-tbl-2' },
               {
@@ -1730,6 +1906,13 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
               },
               {
                 type: 'action',
+                id: 'ins-totp',
+                label: '身份验证器 (2FA)',
+                icon: <ShieldCheck className="w-3.5 h-3.5" />,
+                onClick: () => runCommand('totp'),
+              },
+              {
+                type: 'action',
                 id: 'ins-task',
                 label: '任务清单',
                 icon: <CheckSquare className="w-3.5 h-3.5" />,
@@ -1880,10 +2063,45 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         )}
 
         {/* Contextual Table Editing Bar — appears cleanly whenever cursor is inside a table */}
-        {inTable && editor && (
+        {tableInfo.inTable && editor && (
           <TableActionBar
+            tableInfo={tableInfo}
+            onSetAlign={(align) => {
+              setActiveColumnAlignment(editor, align);
+              emitFormatState(editor);
+            }}
+            onMergeCells={() => {
+              editor.chain().focus().mergeCells().run();
+              emitFormatState(editor);
+            }}
+            onSplitCell={() => {
+              editor.chain().focus().splitCell().run();
+              emitFormatState(editor);
+            }}
+            onAddRowBefore={() => editor.chain().focus().addRowBefore().run()}
             onAddRowAfter={() => editor.chain().focus().addRowAfter().run()}
+            onAddColumnBefore={() => editor.chain().focus().addColumnBefore().run()}
             onAddColumnAfter={() => editor.chain().focus().addColumnAfter().run()}
+            onMoveRowUp={() => {
+              moveActiveRow(editor, -1);
+              emitFormatState(editor);
+            }}
+            onMoveRowDown={() => {
+              moveActiveRow(editor, 1);
+              emitFormatState(editor);
+            }}
+            onMoveColLeft={() => {
+              moveActiveColumn(editor, -1);
+              emitFormatState(editor);
+            }}
+            onMoveColRight={() => {
+              moveActiveColumn(editor, 1);
+              emitFormatState(editor);
+            }}
+            onEqualizeWidths={() => {
+              equalizeTableColumnWidths(editor);
+              onNotify?.('已重置并均分列宽');
+            }}
             onDeleteRow={() => editor.chain().focus().deleteRow().run()}
             onDeleteColumn={() => editor.chain().focus().deleteColumn().run()}
             onDeleteTable={() => editor.chain().focus().deleteTable().run()}
@@ -1900,12 +2118,17 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
               editor?.commands.focus('end');
             }
           }}
-          className="flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 pb-24 md:pb-16 cursor-text"
+          className="relative flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 pb-24 md:pb-16 cursor-text"
           style={{ backgroundColor: 'var(--md-bg)' }}
         >
           <div className="md-preview-prose">
             <EditorContent editor={editor} />
           </div>
+          <TableHandlesOverlay
+            editor={editor}
+            scrollContainerRef={scrollContainerRef}
+            onNotify={onNotify}
+          />
         </div>
 
         <ContextMenu
@@ -1958,6 +2181,27 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           }}
           onApply={handleApplyLinkModal}
           onClose={() => setLinkModalOpen(false)}
+        />
+
+        <TotpInsertModal
+          open={totpModalOpen}
+          onConfirm={(spec) => {
+            editor
+              ?.chain()
+              .focus()
+              .insertContent({
+                type: 'totpToken',
+                attrs: {
+                  secret: spec.secret,
+                  label: spec.label,
+                  digits: spec.digits,
+                  period: spec.period,
+                },
+              })
+              .run();
+            onNotify?.('已插入身份验证器');
+          }}
+          onClose={() => setTotpModalOpen(false)}
         />
       </div>
     );

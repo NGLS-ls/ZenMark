@@ -1,6 +1,161 @@
 import MarkdownIt from 'markdown-it';
 import type { JSONContent } from '@tiptap/react';
 import { createMaskNonce, replaceTokensOutsideTags } from './sanitizeHtml';
+import { formatTotpMarkdown, parseTotpDeclaration } from './totpUtils';
+
+export interface TableMetaPayload {
+  widths?: number[];
+}
+
+const TABLE_META_COMMENT_RE = /<!--\s*mojian-table:\s*(\{[^\n]*?\})\s*-->/g;
+
+function parseTableMetaJson(rawJson: string): TableMetaPayload | null {
+  try {
+    const parsed = JSON.parse(rawJson) as TableMetaPayload;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (Array.isArray(parsed.widths)) {
+      const cleanWidths = parsed.widths.map((w) => {
+        const n = Math.round(Number(w));
+        return Number.isFinite(n) && n >= 48 && n <= 1600 ? n : 0;
+      });
+      if (cleanWidths.some((w) => w > 0)) {
+        return { widths: cleanWidths };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sanitize a standalone HTML `<table>...</table>` block so merged tables round-trip safely
+ * into TipTap without allowing arbitrary script/event-handler HTML injection.
+ */
+function sanitizeHtmlTableForCodec(rawTableHtml: string): string {
+  const ALLOWED_TAGS = new Set([
+    'table',
+    'thead',
+    'tbody',
+    'tfoot',
+    'tr',
+    'th',
+    'td',
+    'colgroup',
+    'col',
+    'p',
+    'br',
+    'strong',
+    'b',
+    'em',
+    'i',
+    'del',
+    's',
+    'code',
+    'mark',
+    'a',
+    'span',
+    'img',
+  ]);
+
+  // Strip script/style/iframe blocks completely first
+  const stripped = rawTableHtml
+    .replace(/<(script|style|iframe|object|embed|svg)[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+
+  return stripped.replace(/<\/?([a-zA-Z0-9]+)([^>]*)>/g, (full, rawTag: string, rawAttrs: string) => {
+    const tag = rawTag.toLowerCase();
+    if (!ALLOWED_TAGS.has(tag)) return '';
+    if (full.startsWith('</')) return `</${tag}>`;
+
+    const safeAttrs: string[] = [];
+    const attrRe = /([a-zA-Z0-9:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+    let m: RegExpExecArray | null;
+    while ((m = attrRe.exec(rawAttrs)) !== null) {
+      const name = m[1].toLowerCase();
+      const val = m[2] ?? m[3] ?? m[4] ?? '';
+      if (name === 'colspan' || name === 'rowspan') {
+        const n = parseInt(val, 10);
+        if (Number.isFinite(n) && n >= 1 && n <= 50) {
+          safeAttrs.push(`${name}="${n}"`);
+        }
+      } else if (name === 'align') {
+        const al = val.trim().toLowerCase();
+        if (al === 'left' || al === 'center' || al === 'right') {
+          safeAttrs.push(`style="text-align:${al}"`);
+        }
+      } else if (name === 'style') {
+        const tm = val.match(/text-align\s*:\s*(left|center|right)/i);
+        if (tm) {
+          safeAttrs.push(`style="text-align:${tm[1].toLowerCase()}"`);
+        }
+      } else if (name === 'data-colwidth') {
+        const parts = val
+          .split(',')
+          .map((p) => parseInt(p.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n >= 48 && n <= 1600);
+        if (parts.length > 0) {
+          safeAttrs.push(`data-colwidth="${parts.join(',')}"`);
+        }
+      } else if (name === 'href' && tag === 'a') {
+        const trimmedHref = val.trim();
+        if (/^(https?:\/\/|mailto:|#)/i.test(trimmedHref)) {
+          safeAttrs.push(`href="${escapeAttr(trimmedHref)}"`);
+        }
+      } else if (name === 'src' && tag === 'img') {
+        const trimmedSrc = val.trim();
+        if (/^(https?:\/\/|data:image\/(?:png|jpe?g|gif|webp|avif);base64,)/i.test(trimmedSrc)) {
+          safeAttrs.push(`src="${escapeAttr(trimmedSrc)}"`);
+        }
+      } else if (name === 'alt' && tag === 'img') {
+        safeAttrs.push(`alt="${escapeAttr(val)}"`);
+      } else if (
+        tag === 'span' &&
+        (name === 'data-type' ||
+          name === 'data-secret' ||
+          name === 'data-label' ||
+          name === 'data-digits' ||
+          name === 'data-period' ||
+          name === 'data-tex')
+      ) {
+        safeAttrs.push(`${name}="${escapeAttr(val)}"`);
+      }
+    }
+
+    const selfClose = tag === 'br' || tag === 'img' || tag === 'col' ? ' /' : '';
+    const attrStr = safeAttrs.length > 0 ? ` ${safeAttrs.join(' ')}` : '';
+    return `<${tag}${attrStr}${selfClose}>`;
+  });
+}
+
+/**
+ * Apply persisted column widths (`data-colwidth`) onto each cell of a rendered HTML `<table>`.
+ */
+function applyColWidthsToHtmlTable(tableHtml: string, widths: number[]): string {
+  if (!widths || widths.length === 0) return tableHtml;
+  return tableHtml.replace(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi, (rowHtml) => {
+    let colCursor = 0;
+    return rowHtml.replace(/<(th|td)\b([^>]*)>/gi, (cellOpen, tag: string, attrs: string) => {
+      const spanMatch = attrs.match(/\bcolspan\s*=\s*"?(\d+)"?/i);
+      const colspan = spanMatch ? Math.max(1, parseInt(spanMatch[1], 10)) : 1;
+      const slice = widths.slice(colCursor, colCursor + colspan);
+      colCursor += colspan;
+      if (slice.length === 0 || slice.every((w) => !w || w <= 0)) {
+        return cellOpen;
+      }
+      if (/\bdata-colwidth\s*=/i.test(attrs)) {
+        return cellOpen;
+      }
+      const colwidthVal = slice.map((w) => (w > 0 ? w : 120)).join(',');
+      return `<${tag}${attrs} data-colwidth="${colwidthVal}">`;
+    });
+  });
+}
+
+function buildTotpTokenHtml(rawDeclaration: string): string {
+  const spec = parseTotpDeclaration(rawDeclaration);
+  return `<span data-type="totp-token" data-secret="${escapeAttr(spec.secret)}" data-label="${escapeAttr(spec.label)}" data-digits="${spec.digits}" data-period="${spec.period}"></span>`;
+}
 
 function escapeAttr(str: string): string {
   return str
@@ -149,6 +304,36 @@ export function markdownToEditorHtml(markdown: string): string {
   // Protect standalone footnote definitions (`[^1]: https://...`) from being swallowed as CommonMark link reference definitions
   working = working.replace(/(^|\n)(\[\^[^\]\s]+\]:)/g, '$1\\$2');
 
+  // Extract optional `<!-- mojian-table: {...} -->` metadata comments right after tables
+  const tableMetaMasks = new Map<string, TableMetaPayload>();
+  let tableMetaIdx = 0;
+  working = working.replace(TABLE_META_COMMENT_RE, (full, rawJson: string) => {
+    const meta = parseTableMetaJson(rawJson);
+    if (!meta) return full;
+    const key = `@@ZM${nonce}TM${tableMetaIdx++}@@`;
+    tableMetaMasks.set(key, meta);
+    return `\n\n${key}\n\n`;
+  });
+
+  // Extract standalone HTML `<table>...</table>` blocks (used for tables with merged cells)
+  const htmlTableMasks = new Map<string, { html: string; attrFallback: string }>();
+  let htmlTableIdx = 0;
+  working = working.replace(
+    /(^|\n)[ \t]*(<table\b[\s\S]*?<\/table>)[ \t]*(?=\n|$)/gi,
+    (_m, lead: string, tableHtml: string) => {
+      const key = `@@ZM${nonce}HT${htmlTableIdx++}@@`;
+      // Convert any inline `{{totp:...}}` inside HTML table cells before sanitizing
+      const withTotp = tableHtml.replace(/\{\{\s*totp\s*:[^}\n]+\}\}/gi, (raw) =>
+        buildTotpTokenHtml(raw)
+      );
+      htmlTableMasks.set(key, {
+        html: sanitizeHtmlTableForCodec(withTotp),
+        attrFallback: '',
+      });
+      return `${lead}\n\n${key}\n\n`;
+    }
+  );
+
   // Extract $$ ... $$ block math into custom TipTap MathBlock placeholders
   const mathMasks = new Map<string, { html: string; attrFallback: string }>();
   let mathIdx = 0;
@@ -188,6 +373,30 @@ export function markdownToEditorHtml(markdown: string): string {
     }
   );
 
+  // Extract inline `{{totp:SECRET|Label}}` declarations outside code spans/fences
+  const totpMasks = new Map<string, { html: string; attrFallback: string }>();
+  let totpIdx = 0;
+  working = working.replace(/\{\{\s*totp\s*:[^}\n]+\}\}/gi, (raw) => {
+    const key = `@@ZM${nonce}TP${totpIdx++}@@`;
+    totpMasks.set(key, {
+      html: buildTotpTokenHtml(raw),
+      attrFallback: escapeAttr(raw),
+    });
+    return key;
+  });
+
+  // Preserve explicit `<br>` / `<br/>` line breaks (e.g. Shift+Enter inside GFM pipe table cells)
+  const brMasks = new Map<string, { html: string; attrFallback: string }>();
+  let brIdx = 0;
+  working = working.replace(/<br\s*\/?>/gi, (raw) => {
+    const key = `@@ZM${nonce}BR${brIdx++}@@`;
+    brMasks.set(key, {
+      html: '<br />',
+      attrFallback: escapeAttr(raw),
+    });
+    return key;
+  });
+
   for (const [key, original] of inlineCodeMasks.entries()) {
     working = working.split(key).join(original);
   }
@@ -199,12 +408,34 @@ export function markdownToEditorHtml(markdown: string): string {
 
   let html = codecParser.render(working);
 
-  // Restore block math wrapped in <p> first, then safely restore any remaining tokens outside HTML tags
+  // Restore block math & HTML tables wrapped in <p> first, then safely restore inline tokens outside HTML tags
   for (const [key, entry] of mathMasks.entries()) {
     html = html.split(`<p>${key}</p>`).join(entry.html);
   }
-  const allTokenMasks = new Map([...mathMasks.entries(), ...inlineMathMasks.entries()]);
+  for (const [key, entry] of htmlTableMasks.entries()) {
+    html = html.split(`<p>${key}</p>`).join(entry.html);
+  }
+  const allTokenMasks = new Map([
+    ...mathMasks.entries(),
+    ...htmlTableMasks.entries(),
+    ...inlineMathMasks.entries(),
+    ...totpMasks.entries(),
+    ...brMasks.entries(),
+  ]);
   html = replaceTokensOutsideTags(html, allTokenMasks);
+
+  // Bind persisted `<!-- mojian-table: {"widths":[...]} -->` metadata to the immediately preceding `<table>`
+  for (const [key, meta] of tableMetaMasks.entries()) {
+    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const precedingTableRe = new RegExp(`(<table\\b[\\s\\S]*?<\\/table>)\\s*(?:<p>\\s*)?${escapedKey}(?:\\s*<\\/p>)?`, 'i');
+    if (precedingTableRe.test(html) && meta.widths) {
+      html = html.replace(precedingTableRe, (_m, tableHtml: string) =>
+        applyColWidthsToHtmlTable(tableHtml, meta.widths || [])
+      );
+    } else {
+      html = html.split(`<p>${key}</p>`).join('').split(key).join('');
+    }
+  }
 
   return html;
 }
@@ -237,6 +468,14 @@ function serializeInline(nodes?: JSONContent[]): string {
       if (node.type === 'inlineMath') {
         const tex = String(node.attrs?.tex || '').trim();
         return `$${tex}$`;
+      }
+      if (node.type === 'totpToken') {
+        return formatTotpMarkdown({
+          secret: String(node.attrs?.secret || ''),
+          label: String(node.attrs?.label || ''),
+          digits: Number(node.attrs?.digits || 6),
+          period: Number(node.attrs?.period || 30),
+        });
       }
       if (node.type === 'image') {
         const alt = escapeBracketLabel(String(node.attrs?.alt || ''));
@@ -285,25 +524,160 @@ function serializeInline(nodes?: JSONContent[]): string {
     .join('');
 }
 
+function serializeInlineToHtml(nodes?: JSONContent[]): string {
+  if (!nodes || nodes.length === 0) return '';
+  return nodes
+    .map((node) => {
+      if (node.type === 'hardBreak') return '<br />';
+      if (node.type === 'inlineMath') {
+        const tex = String(node.attrs?.tex || '').trim();
+        return `<span data-type="inline-math" data-tex="${escapeAttr(encodeURIComponent(tex))}"></span>`;
+      }
+      if (node.type === 'totpToken') {
+        return formatTotpMarkdown({
+          secret: String(node.attrs?.secret || ''),
+          label: String(node.attrs?.label || ''),
+          digits: Number(node.attrs?.digits || 6),
+          period: Number(node.attrs?.period || 30),
+        });
+      }
+      if (node.type === 'image') {
+        const alt = escapeAttr(String(node.attrs?.alt || ''));
+        const src = escapeAttr(String(node.attrs?.src || ''));
+        return `<img src="${src}" alt="${alt}" />`;
+      }
+      if (node.type !== 'text') return escapeHtml(serializeNode(node));
+
+      let html = escapeHtml(node.text || '');
+      const marks = node.marks || [];
+      for (const mark of marks) {
+        if (mark.type === 'code') html = `<code>${html}</code>`;
+        else if (mark.type === 'bold') html = `<strong>${html}</strong>`;
+        else if (mark.type === 'italic') html = `<em>${html}</em>`;
+        else if (mark.type === 'strike') html = `<del>${html}</del>`;
+        else if (mark.type === 'highlight') html = `<mark>${html}</mark>`;
+        else if (mark.type === 'link') {
+          const href = escapeAttr(String(mark.attrs?.href || '').trim());
+          if (href) html = `<a href="${href}">${html}</a>`;
+        }
+      }
+      return html;
+    })
+    .join('');
+}
+
+function readCellAlign(cell: JSONContent): 'left' | 'center' | 'right' | null {
+  const alignRaw = String(cell.attrs?.textAlign || cell.attrs?.style || '').toLowerCase();
+  if (alignRaw.includes('center')) return 'center';
+  if (alignRaw.includes('right')) return 'right';
+  if (alignRaw.includes('left')) return 'left';
+  return null;
+}
+
+function extractCustomColWidths(rows: JSONContent[]): number[] | null {
+  if (rows.length === 0) return null;
+  const widths: number[] = [];
+  let hasAny = false;
+  for (const row of rows) {
+    let colIdx = 0;
+    for (const cell of row.content || []) {
+      const colspan = Math.max(1, Number(cell.attrs?.colspan || 1));
+      const cw = cell.attrs?.colwidth;
+      if (Array.isArray(cw)) {
+        for (let k = 0; k < colspan; k++) {
+          const v = Math.round(Number(cw[k] || 0));
+          if (Number.isFinite(v) && v >= 48 && v <= 1600 && !widths[colIdx + k]) {
+            widths[colIdx + k] = v;
+            hasAny = true;
+          }
+        }
+      }
+      colIdx += colspan;
+    }
+    if (hasAny) break;
+  }
+  return hasAny ? widths.map((w) => (w && w >= 48 ? w : 120)) : null;
+}
+
+function serializeHtmlTable(rows: JSONContent[], customWidths: number[] | null): string {
+  const renderRow = (row: JSONContent) => {
+    const cells = (row.content || []).map((cell) => {
+      const tag = cell.type === 'tableHeader' ? 'th' : 'td';
+      const attrs: string[] = [];
+      const colspan = Math.max(1, Number(cell.attrs?.colspan || 1));
+      const rowspan = Math.max(1, Number(cell.attrs?.rowspan || 1));
+      const align = readCellAlign(cell);
+      if (colspan > 1) attrs.push(`colspan="${colspan}"`);
+      if (rowspan > 1) attrs.push(`rowspan="${rowspan}"`);
+      if (align) attrs.push(`style="text-align:${align}"`);
+      const inner = (cell.content || [])
+        .map((p) => serializeInlineToHtml(p.content))
+        .join('<br />');
+      const attrStr = attrs.length > 0 ? ` ${attrs.join(' ')}` : '';
+      return `    <${tag}${attrStr}>${inner}</${tag}>`;
+    });
+    return `  <tr>\n${cells.join('\n')}\n  </tr>`;
+  };
+
+  const firstRowIsHeader =
+    rows.length > 0 &&
+    (rows[0].content || []).length > 0 &&
+    (rows[0].content || []).every((c) => c.type === 'tableHeader');
+
+  const lines: string[] = ['<table>'];
+  if (firstRowIsHeader) {
+    lines.push('  <thead>');
+    lines.push(renderRow(rows[0]));
+    lines.push('  </thead>');
+    if (rows.length > 1) {
+      lines.push('  <tbody>');
+      for (let i = 1; i < rows.length; i++) {
+        lines.push(renderRow(rows[i]));
+      }
+      lines.push('  </tbody>');
+    }
+  } else {
+    lines.push('  <tbody>');
+    for (const row of rows) {
+      lines.push(renderRow(row));
+    }
+    lines.push('  </tbody>');
+  }
+  lines.push('</table>');
+  if (customWidths) {
+    lines.push(`<!-- mojian-table: ${JSON.stringify({ widths: customWidths })} -->`);
+  }
+  return lines.join('\n');
+}
+
 function serializeTable(node: JSONContent): string {
   const rows = node.content || [];
   if (rows.length === 0) return '';
 
+  const customWidths = extractCustomColWidths(rows);
+
+  // Progressive compatibility: only emit standard HTML <table> when the table actually has merged cells
+  const hasMergedCells = rows.some((row) =>
+    (row.content || []).some(
+      (cell) => Number(cell.attrs?.colspan || 1) > 1 || Number(cell.attrs?.rowspan || 1) > 1
+    )
+  );
+  if (hasMergedCells) {
+    return serializeHtmlTable(rows, customWidths);
+  }
+
   const alignments: Array<'left' | 'center' | 'right' | null> = [];
-  const matrix: string[][] = rows.map((row, rowIdx) =>
+  const matrix: string[][] = rows.map((row) =>
     (row.content || []).map((cell, colIdx) => {
-      if (rowIdx === 0) {
-        const alignRaw = String(cell.attrs?.textAlign || cell.attrs?.style || '').toLowerCase();
-        if (alignRaw.includes('center')) alignments[colIdx] = 'center';
-        else if (alignRaw.includes('right')) alignments[colIdx] = 'right';
-        else if (alignRaw.includes('left')) alignments[colIdx] = 'left';
-        else alignments[colIdx] = null;
+      if (alignments[colIdx] === undefined || alignments[colIdx] === null) {
+        const align = readCellAlign(cell);
+        if (align) alignments[colIdx] = align;
+        else if (alignments[colIdx] === undefined) alignments[colIdx] = null;
       }
       return (cell.content || [])
-        .map((p) => serializeInline(p.content))
+        .map((p) => serializeInline(p.content).replace(/ {2}\n|\n/g, '<br>'))
         .join('<br>')
         .replace(/(?<!\\)\|/g, '\\|')
-        .replace(/\n/g, ' ')
         .trim();
     })
   );
@@ -322,6 +696,9 @@ function serializeTable(node: JSONContent): string {
   const lines = [padRow(matrix[0]), divider];
   for (let i = 1; i < matrix.length; i++) {
     lines.push(padRow(matrix[i]));
+  }
+  if (customWidths) {
+    lines.push(`<!-- mojian-table: ${JSON.stringify({ widths: customWidths })} -->`);
   }
   return lines.join('\n');
 }

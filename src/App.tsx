@@ -325,7 +325,7 @@ export default function App() {
     }
   }, [enabledPluginIds, customManifests]);
 
-  // Listen to direct in-document diagram edit requests from MermaidNodeView
+  // Listen to direct in-document diagram edit requests from MermaidNodeView & toast events from inline NodeViews
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (
@@ -338,9 +338,17 @@ export default function App() {
         onSaveCallback: detail.onSave,
       });
     };
+    const toastHandler = (event: Event) => {
+      const msg = (event as CustomEvent<{ message?: string }>).detail?.message;
+      if (msg) showToast(msg);
+    };
     window.addEventListener('mojian:edit-diagram', handler);
-    return () => window.removeEventListener('mojian:edit-diagram', handler);
-  }, []);
+    window.addEventListener('mojian:toast', toastHandler);
+    return () => {
+      window.removeEventListener('mojian:edit-diagram', handler);
+      window.removeEventListener('mojian:toast', toastHandler);
+    };
+  }, [showToast]);
 
   // Firebase Auth listener
   useEffect(() => {

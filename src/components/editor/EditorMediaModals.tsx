@@ -1,5 +1,6 @@
-import React, { useRef } from 'react';
-import { ImagePlus, Link2, Unlink, Upload, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ImagePlus, Link2, ShieldCheck, Unlink, Upload, X } from 'lucide-react';
+import { generateTotpSync, parseTotpDeclaration } from '../../utils/totpUtils';
 
 interface ImageInsertModalProps {
   open: boolean;
@@ -361,6 +362,216 @@ export const LinkEditModal: React.FC<LinkEditModalProps> = ({
                 确定
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface TotpInsertModalProps {
+  open: boolean;
+  onConfirm: (spec: { secret: string; label: string; digits: number; period: number }) => void;
+  onClose: () => void;
+}
+
+export const TotpInsertModal: React.FC<TotpInsertModalProps> = ({ open, onConfirm, onClose }) => {
+  const [rawInput, setRawInput] = useState('');
+  const [labelInput, setLabelInput] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!open) return;
+    setRawInput('');
+    setLabelInput('');
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [open]);
+
+  const parsed = useMemo(() => parseTotpDeclaration(rawInput), [rawInput]);
+  const preview = useMemo(() => {
+    if (!parsed.valid) return null;
+    return generateTotpSync(parsed.secret, {
+      digits: parsed.digits,
+      period: parsed.period,
+      timestampMs: nowMs,
+    });
+  }, [parsed, nowMs]);
+
+  if (!open) return null;
+
+  const handleConfirm = () => {
+    if (!parsed.valid) return;
+    onConfirm({
+      secret: parsed.secret,
+      label: labelInput.trim() || parsed.label,
+      digits: parsed.digits,
+      period: parsed.period,
+    });
+    onClose();
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="插入身份验证器"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/35"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md rounded-2xl shadow-2xl overflow-hidden"
+        style={{
+          backgroundColor: 'var(--md-bg)',
+          border: '1px solid var(--md-border)',
+          color: 'var(--md-text)',
+        }}
+      >
+        <div
+          className="px-4 py-3 flex items-center justify-between"
+          style={{ borderBottom: '1px solid var(--md-border)' }}
+        >
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <ShieldCheck className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />
+            <span>插入身份验证器 (2FA 动态验证码)</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭身份验证器弹窗"
+            className="p-1 rounded-md cursor-pointer opacity-70 hover:opacity-100"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3">
+          <div>
+            <label htmlFor="mojian-totp-secret" className="block text-xs font-medium mb-1">
+              Base32 密钥或 otpauth:// 链接
+            </label>
+            <input
+              id="mojian-totp-secret"
+              type="text"
+              autoFocus
+              value={rawInput}
+              onChange={(e) => setRawInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && parsed.valid) {
+                  e.preventDefault();
+                  handleConfirm();
+                } else if (e.key === 'Escape') {
+                  onClose();
+                }
+              }}
+              placeholder="例如 JBSWY3DPEHPK3PXP 或 otpauth://totp/..."
+              className="w-full px-3 py-2 rounded-lg text-xs font-mono outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+              style={{
+                backgroundColor: 'var(--md-surface)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-text)',
+              }}
+            />
+          </div>
+
+          <div>
+            <label htmlFor="mojian-totp-label" className="block text-xs font-medium mb-1">
+              备注标签 (可选)
+            </label>
+            <input
+              id="mojian-totp-label"
+              type="text"
+              value={labelInput}
+              onChange={(e) => setLabelInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && parsed.valid) {
+                  e.preventDefault();
+                  handleConfirm();
+                } else if (e.key === 'Escape') {
+                  onClose();
+                }
+              }}
+              placeholder={parsed.label || '例如：GitHub、生产控制台'}
+              className="w-full px-3 py-2 rounded-lg text-xs outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+              style={{
+                backgroundColor: 'var(--md-surface)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-text)',
+              }}
+            />
+          </div>
+
+          {/* Live offline verification preview */}
+          {rawInput.trim() && (
+            <div
+              className="rounded-xl px-3 py-2.5 text-xs flex items-center justify-between gap-2"
+              style={{
+                backgroundColor: parsed.valid ? 'var(--md-surface)' : 'rgba(220, 38, 38, 0.08)',
+                border: parsed.valid
+                  ? '1px solid var(--md-border)'
+                  : '1px solid rgba(220, 38, 38, 0.4)',
+              }}
+            >
+              {parsed.valid && preview ? (
+                <>
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+                    <div>
+                      <div className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
+                        校验通过 · 本地实时动态验证码
+                      </div>
+                      <div className="font-mono font-bold text-base tracking-wider tabular-nums">
+                        {preview.formattedCode}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[11px] tabular-nums" style={{ color: 'var(--md-muted)' }}>
+                    {preview.remainingSeconds}s 后刷新
+                  </span>
+                </>
+              ) : (
+                <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{parsed.error || '请输入有效的 Base32 密钥'}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--md-muted)' }}>
+            纯本地离线计算（零联网传输），正文与表格单元格内均可直接使用；也可直接输入{' '}
+            <code className="px-1 py-0.5 rounded" style={{ backgroundColor: 'var(--md-surface)' }}>
+              {'{{totp:密钥}}'}
+            </code>{' '}
+            自动转换。导出 HTML / 打印 PDF 时会自动脱敏隐藏密钥。
+          </p>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-lg text-xs cursor-pointer"
+              style={{
+                backgroundColor: 'var(--md-surface)',
+                border: '1px solid var(--md-border)',
+              }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!parsed.valid}
+              onClick={handleConfirm}
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-white cursor-pointer disabled:opacity-45"
+              style={{ backgroundColor: 'var(--md-accent)' }}
+            >
+              插入验证器
+            </button>
           </div>
         </div>
       </div>

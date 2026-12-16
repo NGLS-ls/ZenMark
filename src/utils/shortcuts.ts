@@ -141,7 +141,8 @@ export type MarkdownEditCommand =
   | 'hr'
   | 'mathInline'
   | 'mathBlock'
-  | 'table';
+  | 'table'
+  | 'totp';
 
 export interface TextEditResult {
   value: string;
@@ -255,6 +256,10 @@ export function applyMarkdownCommand(
       const cursor = start + snippet.length;
       return { value: next, selectionStart: cursor, selectionEnd: cursor };
     }
+    case 'totp': {
+      const secret = selected || payload || 'JBSWY3DPEHPK3PXP';
+      return wrap('{{totp:', '}}', secret);
+    }
   }
 }
 
@@ -262,7 +267,7 @@ export function buildMarkdownTable(rows: number, cols: number): string {
   const safeRows = Math.max(1, Math.min(rows, 12));
   const safeCols = Math.max(1, Math.min(cols, 10));
   const header = `| ${Array.from({ length: safeCols }, (_, i) => `标题 ${i + 1}`).join(' | ')} |`;
-  const divider = `| ${Array.from({ length: safeCols }, () => '---').join(' | ')} |`;
+  const divider = `| ${Array.from({ length: safeCols }, () => ':---:').join(' | ')} |`;
   const body = Array.from(
     { length: safeRows },
     (_, r) => `| ${Array.from({ length: safeCols }, (_, c) => `单元格 ${r + 1}-${c + 1}`).join(' | ')} |`
