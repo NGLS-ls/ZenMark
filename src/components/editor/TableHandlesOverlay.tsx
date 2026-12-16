@@ -153,6 +153,35 @@ function measureTable(
   };
 }
 
+function segmentsEqual(a: SegmentRect[], b: SegmentRect[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].index !== b[i].index ||
+      Math.abs(a[i].start - b[i].start) > 0.5 ||
+      Math.abs(a[i].size - b[i].size) > 0.5
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function metricsEqual(a: HoveredTableMetrics | null, b: HoveredTableMetrics | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.tableEl === b.tableEl &&
+    a.tablePos === b.tablePos &&
+    Math.abs(a.top - b.top) <= 0.5 &&
+    Math.abs(a.left - b.left) <= 0.5 &&
+    Math.abs(a.width - b.width) <= 0.5 &&
+    Math.abs(a.height - b.height) <= 0.5 &&
+    segmentsEqual(a.cols, b.cols) &&
+    segmentsEqual(a.rows, b.rows)
+  );
+}
+
 export const TableHandlesOverlay: React.FC<TableHandlesOverlayProps> = ({
   editor,
   scrollContainerRef,
@@ -165,24 +194,52 @@ export const TableHandlesOverlay: React.FC<TableHandlesOverlayProps> = ({
   const activeTableElRef = useRef<HTMLTableElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const rafMeasureRef = useRef<number | null>(null);
+  const quickUpHandlerRef = useRef<(() => void) | null>(null);
   const dragRef = useRef<DragReorderState | null>(null);
   const metricsRef = useRef<HoveredTableMetrics | null>(null);
   metricsRef.current = metrics;
+
+  const commitMetricsIfChanged = useCallback((next: HoveredTableMetrics | null) => {
+    setMetrics((prev) => (metricsEqual(prev, next) ? prev : next));
+  }, []);
 
   const refreshMetrics = useCallback(() => {
     const container = scrollContainerRef.current;
     const tableEl = activeTableElRef.current;
     if (!editor || editor.isDestroyed || !container || !tableEl) {
-      setMetrics(null);
+      commitMetricsIfChanged(null);
       return;
     }
     const next = measureTable(editor, container, tableEl);
-    setMetrics(next);
+    commitMetricsIfChanged(next);
     if (!next) {
       activeTableElRef.current = null;
       setPopover(null);
     }
-  }, [editor, scrollContainerRef]);
+  }, [editor, scrollContainerRef, commitMetricsIfChanged]);
+
+  const scheduleRafMeasure = useCallback(() => {
+    if (rafMeasureRef.current !== null) return;
+    rafMeasureRef.current = window.requestAnimationFrame(() => {
+      rafMeasureRef.current = null;
+      refreshMetrics();
+    });
+  }, [refreshMetrics]);
+
+  // Ensure any lingering quick-up listener or rAF is cleaned up on unmount
+  useEffect(() => {
+    return () => {
+      if (rafMeasureRef.current !== null) {
+        window.cancelAnimationFrame(rafMeasureRef.current);
+        rafMeasureRef.current = null;
+      }
+      if (quickUpHandlerRef.current) {
+        window.removeEventListener('pointerup', quickUpHandlerRef.current);
+        quickUpHandlerRef.current = null;
+      }
+    };
+  }, []);
 
   const cancelHideTimer = () => {
     if (hideTimerRef.current) {
@@ -215,12 +272,12 @@ export const TableHandlesOverlay: React.FC<TableHandlesOverlayProps> = ({
       const tableEl = target?.closest('table') as HTMLTableElement | null;
       if (tableEl && container.contains(tableEl)) {
         cancelHideTimer();
-        if (activeTableElRef.current !== tableEl) {
+        // Skip redundant full-table DOM measurement when pointer moves within the already-measured table
+        if (activeTableElRef.current !== tableEl || !metricsRef.current) {
           activeTableElRef.current = tableEl;
           setPopover(null);
+          scheduleRafMeasure();
         }
-        const next = measureTable(editor, container, tableEl);
-        if (next) setMetrics(next);
       } else if (activeTableElRef.current && !popover) {
         scheduleHide();
       }
@@ -257,23 +314,23 @@ export const TableHandlesOverlay: React.FC<TableHandlesOverlayProps> = ({
       container.removeEventListener('dblclick', onDblClick);
       cancelHideTimer();
     };
-  }, [editor, scrollContainerRef, popover, scheduleHide, refreshMetrics, onNotify]);
+  }, [editor, scrollContainerRef, popover, scheduleHide, scheduleRafMeasure, refreshMetrics, onNotify]);
 
-  // Keep overlay synced when editor transactions or window resize occur
+  // Keep overlay synced when editor transactions, scroll, or window resize occur (rAF-throttled)
   useEffect(() => {
     if (!editor) return;
-    const onTx = () => {
+    const onChange = () => {
       if (activeTableElRef.current) {
-        window.requestAnimationFrame(refreshMetrics);
+        scheduleRafMeasure();
       }
     };
-    editor.on('transaction', onTx);
-    window.addEventListener('resize', onTx);
+    editor.on('transaction', onChange);
+    window.addEventListener('resize', onChange);
     return () => {
-      editor.off('transaction', onTx);
-      window.removeEventListener('resize', onTx);
+      editor.off('transaction', onChange);
+      window.removeEventListener('resize', onChange);
     };
-  }, [editor, refreshMetrics]);
+  }, [editor, scheduleRafMeasure]);
 
   // Dismiss popover on outside pointerdown or Escape
   useEffect(() => {
@@ -403,14 +460,22 @@ export const TableHandlesOverlay: React.FC<TableHandlesOverlayProps> = ({
       dragRef.current = initial;
       setDragState(initial);
 
+      if (quickUpHandlerRef.current) {
+        window.removeEventListener('pointerup', quickUpHandlerRef.current);
+        quickUpHandlerRef.current = null;
+      }
       const onQuickUp = () => {
         window.removeEventListener('pointerup', onQuickUp);
+        if (quickUpHandlerRef.current === onQuickUp) {
+          quickUpHandlerRef.current = null;
+        }
         if (!dragRef.current?.moved) {
           const popX = Math.min(window.innerWidth - 210, Math.max(12, handleRect.left));
           const popY = Math.min(window.innerHeight - 280, Math.max(12, handleRect.bottom + 6));
           setPopover({ kind, index, x: popX, y: popY });
         }
       };
+      quickUpHandlerRef.current = onQuickUp;
       window.addEventListener('pointerup', onQuickUp);
     } else {
       const popX = Math.min(window.innerWidth - 210, Math.max(12, handleRect.left));

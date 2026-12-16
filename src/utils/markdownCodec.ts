@@ -89,13 +89,13 @@ function sanitizeHtmlTableForCodec(rawTableHtml: string): string {
         if (tm) {
           safeAttrs.push(`style="text-align:${tm[1].toLowerCase()}"`);
         }
-      } else if (name === 'data-colwidth') {
+      } else if (name === 'colwidth' || name === 'data-colwidth') {
         const parts = val
           .split(',')
           .map((p) => parseInt(p.trim(), 10))
           .filter((n) => Number.isFinite(n) && n >= 48 && n <= 1600);
         if (parts.length > 0) {
-          safeAttrs.push(`data-colwidth="${parts.join(',')}"`);
+          safeAttrs.push(`colwidth="${parts.join(',')}"`);
         }
       } else if (name === 'href' && tag === 'a') {
         const trimmedHref = val.trim();
@@ -109,13 +109,18 @@ function sanitizeHtmlTableForCodec(rawTableHtml: string): string {
         }
       } else if (name === 'alt' && tag === 'img') {
         safeAttrs.push(`alt="${escapeAttr(val)}"`);
+      } else if (tag === 'span' && name === 'data-type') {
+        const cleanType = val.trim().toLowerCase();
+        if (cleanType === 'totp-token' || cleanType === 'inline-math') {
+          safeAttrs.push(`data-type="${cleanType}"`);
+        }
       } else if (
         tag === 'span' &&
-        (name === 'data-type' ||
-          name === 'data-secret' ||
+        (name === 'data-secret' ||
           name === 'data-label' ||
           name === 'data-digits' ||
           name === 'data-period' ||
+          name === 'data-algorithm' ||
           name === 'data-tex')
       ) {
         safeAttrs.push(`${name}="${escapeAttr(val)}"`);
@@ -129,32 +134,50 @@ function sanitizeHtmlTableForCodec(rawTableHtml: string): string {
 }
 
 /**
- * Apply persisted column widths (`data-colwidth`) onto each cell of a rendered HTML `<table>`.
+ * Apply persisted column widths (`colwidth`) onto each cell of a rendered HTML `<table>`,
+ * accurately tracking `rowspan` & `colspan` occupancy so merged cells never shift subsequent rows' widths.
  */
 function applyColWidthsToHtmlTable(tableHtml: string, widths: number[]): string {
   if (!widths || widths.length === 0) return tableHtml;
+  const occupied = new Set<string>();
+  let rowIndex = 0;
+
   return tableHtml.replace(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi, (rowHtml) => {
+    const r = rowIndex++;
     let colCursor = 0;
     return rowHtml.replace(/<(th|td)\b([^>]*)>/gi, (cellOpen, tag: string, attrs: string) => {
-      const spanMatch = attrs.match(/\bcolspan\s*=\s*"?(\d+)"?/i);
-      const colspan = spanMatch ? Math.max(1, parseInt(spanMatch[1], 10)) : 1;
+      while (occupied.has(`${r},${colCursor}`)) {
+        colCursor++;
+      }
+      const colSpanMatch = attrs.match(/\bcolspan\s*=\s*"?(\d+)"?/i);
+      const rowSpanMatch = attrs.match(/\browspan\s*=\s*"?(\d+)"?/i);
+      const colspan = colSpanMatch ? Math.max(1, parseInt(colSpanMatch[1], 10)) : 1;
+      const rowspan = rowSpanMatch ? Math.max(1, parseInt(rowSpanMatch[1], 10)) : 1;
+
+      for (let dr = 0; dr < rowspan; dr++) {
+        for (let dc = 0; dc < colspan; dc++) {
+          occupied.add(`${r + dr},${colCursor + dc}`);
+        }
+      }
+
       const slice = widths.slice(colCursor, colCursor + colspan);
       colCursor += colspan;
+
       if (slice.length === 0 || slice.every((w) => !w || w <= 0)) {
         return cellOpen;
       }
-      if (/\bdata-colwidth\s*=/i.test(attrs)) {
+      if (/\b(?:data-)?colwidth\s*=/i.test(attrs)) {
         return cellOpen;
       }
       const colwidthVal = slice.map((w) => (w > 0 ? w : 120)).join(',');
-      return `<${tag}${attrs} data-colwidth="${colwidthVal}">`;
+      return `<${tag}${attrs} colwidth="${colwidthVal}">`;
     });
   });
 }
 
 function buildTotpTokenHtml(rawDeclaration: string): string {
   const spec = parseTotpDeclaration(rawDeclaration);
-  return `<span data-type="totp-token" data-secret="${escapeAttr(spec.secret)}" data-label="${escapeAttr(spec.label)}" data-digits="${spec.digits}" data-period="${spec.period}"></span>`;
+  return `<span data-type="totp-token" data-secret="${escapeAttr(spec.secret)}" data-label="${escapeAttr(spec.label)}" data-digits="${spec.digits}" data-period="${spec.period}" data-algorithm="${escapeAttr(spec.algorithm)}"></span>`;
 }
 
 function escapeAttr(str: string): string {
@@ -323,7 +346,7 @@ export function markdownToEditorHtml(markdown: string): string {
     (_m, lead: string, tableHtml: string) => {
       const key = `@@ZM${nonce}HT${htmlTableIdx++}@@`;
       // Convert any inline `{{totp:...}}` inside HTML table cells before sanitizing
-      const withTotp = tableHtml.replace(/\{\{\s*totp\s*:[^}\n]+\}\}/gi, (raw) =>
+      const withTotp = tableHtml.replace(/\{\{\s*totp\s*:[\s\S]*?\}\}/gi, (raw) =>
         buildTotpTokenHtml(raw)
       );
       htmlTableMasks.set(key, {
@@ -373,10 +396,10 @@ export function markdownToEditorHtml(markdown: string): string {
     }
   );
 
-  // Extract inline `{{totp:SECRET|Label}}` declarations outside code spans/fences
+  // Extract inline `{{totp:SECRET|Label}}` declarations (including accidental multiline labels) outside code spans/fences
   const totpMasks = new Map<string, { html: string; attrFallback: string }>();
   let totpIdx = 0;
-  working = working.replace(/\{\{\s*totp\s*:[^}\n]+\}\}/gi, (raw) => {
+  working = working.replace(/\{\{\s*totp\s*:[\s\S]*?\}\}/gi, (raw) => {
     const key = `@@ZM${nonce}TP${totpIdx++}@@`;
     totpMasks.set(key, {
       html: buildTotpTokenHtml(raw),
@@ -475,6 +498,7 @@ function serializeInline(nodes?: JSONContent[]): string {
           label: String(node.attrs?.label || ''),
           digits: Number(node.attrs?.digits || 6),
           period: Number(node.attrs?.period || 30),
+          algorithm: String(node.attrs?.algorithm || 'SHA1'),
         });
       }
       if (node.type === 'image') {
@@ -539,6 +563,7 @@ function serializeInlineToHtml(nodes?: JSONContent[]): string {
           label: String(node.attrs?.label || ''),
           digits: Number(node.attrs?.digits || 6),
           period: Number(node.attrs?.period || 30),
+          algorithm: String(node.attrs?.algorithm || 'SHA1'),
         });
       }
       if (node.type === 'image') {
@@ -567,7 +592,9 @@ function serializeInlineToHtml(nodes?: JSONContent[]): string {
 }
 
 function readCellAlign(cell: JSONContent): 'left' | 'center' | 'right' | null {
-  const alignRaw = String(cell.attrs?.textAlign || cell.attrs?.style || '').toLowerCase();
+  const alignRaw = String(
+    cell.attrs?.align || cell.attrs?.textAlign || cell.attrs?.style || ''
+  ).toLowerCase();
   if (alignRaw.includes('center')) return 'center';
   if (alignRaw.includes('right')) return 'right';
   if (alignRaw.includes('left')) return 'left';

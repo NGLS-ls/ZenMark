@@ -63,18 +63,18 @@ export function getActiveTableInfo(editor: Editor | null): ActiveTableInfo {
     const map = rect.map;
     const tablePos = rect.tableStart - 1;
 
-    // Determine active column alignment from header cell (row 0) or current cell
+    // Determine active column alignment from header cell (row 0) or current cell (unified on TipTap native `align`)
     let align: TableAlign | null = null;
     const headerOffset = map.map[rect.left];
     if (headerOffset !== undefined) {
       const headerCell = rect.table.nodeAt(headerOffset);
-      align = normalizeAlign(headerCell?.attrs?.textAlign);
+      align = normalizeAlign(headerCell?.attrs?.align ?? headerCell?.attrs?.textAlign);
     }
     if (!align) {
       const activeOffset = map.map[rect.top * map.width + rect.left];
       if (activeOffset !== undefined) {
         const activeCell = rect.table.nodeAt(activeOffset);
-        align = normalizeAlign(activeCell?.attrs?.textAlign);
+        align = normalizeAlign(activeCell?.attrs?.align ?? activeCell?.attrs?.textAlign);
       }
     }
 
@@ -132,7 +132,7 @@ export function insertDefaultCenteredTable(editor: Editor, rows = 3, cols = 3): 
     if (!cell) continue;
     tr.setNodeMarkup(found.start + cellOffset, undefined, {
       ...cell.attrs,
-      textAlign: 'center',
+      align: 'center',
     });
   }
   editor.view.dispatch(tr);
@@ -170,7 +170,7 @@ export function setColumnRangeAlignment(
       if (!cell) continue;
       tr.setNodeMarkup(tableStart + cellOffset, undefined, {
         ...cell.attrs,
-        textAlign: align,
+        align,
       });
     }
   }
@@ -457,7 +457,8 @@ export function duplicateTableColumnByIndex(
 }
 
 /**
- * Reset/equalize all custom column widths on the active (or specified) table so columns distribute evenly.
+ * Truly equalize all column widths across the table to uniform pixel widths fitting the container
+ * without triggering unexpected horizontal overflow (falls back to clearing colwidth if unmounted).
  */
 export function equalizeTableColumnWidths(editor: Editor, explicitTablePos?: number | null): boolean {
   const { state } = editor;
@@ -473,6 +474,33 @@ export function equalizeTableColumnWidths(editor: Editor, explicitTablePos?: num
 
   const tableStart = tablePos + 1;
   const map = TableMap.get(tableNode);
+  if (map.width <= 0) return false;
+
+  // Compute equal target pixel width based on the table wrapper's inner available width
+  let equalColWidth: number | null = null;
+  try {
+    const domNode = editor.view.nodeDOM(tablePos) as HTMLElement | null;
+    const wrapper = domNode?.classList?.contains('tableWrapper')
+      ? domNode
+      : (domNode?.closest?.('.tableWrapper') as HTMLElement | null);
+    if (wrapper) {
+      const style = window.getComputedStyle(wrapper);
+      const padL = parseFloat(style.paddingLeft || '0') || 0;
+      const padR = parseFloat(style.paddingRight || '0') || 0;
+      const innerWidth = Math.max(0, wrapper.clientWidth - padL - padR - 2);
+      if (innerWidth > 0) {
+        equalColWidth = Math.max(64, Math.floor(innerWidth / map.width));
+      }
+    } else if (domNode) {
+      const rectWidth = domNode.getBoundingClientRect().width;
+      if (rectWidth > 0) {
+        equalColWidth = Math.max(64, Math.floor(rectWidth / map.width));
+      }
+    }
+  } catch {
+    equalColWidth = null;
+  }
+
   const visited = new Set<number>();
   const tr = state.tr;
 
@@ -481,10 +509,13 @@ export function equalizeTableColumnWidths(editor: Editor, explicitTablePos?: num
     if (visited.has(offset)) continue;
     visited.add(offset);
     const cell = tableNode.nodeAt(offset);
-    if (!cell || !cell.attrs?.colwidth) continue;
+    if (!cell) continue;
+    const colspan = Math.max(1, Number(cell.attrs?.colspan || 1));
+    const nextColwidth =
+      equalColWidth !== null ? Array.from({ length: colspan }, () => equalColWidth) : null;
     tr.setNodeMarkup(tableStart + offset, undefined, {
       ...cell.attrs,
-      colwidth: null,
+      colwidth: nextColwidth,
     });
   }
 

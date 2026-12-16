@@ -3,23 +3,42 @@ import TableCell from '@tiptap/extension-table-cell';
 import TableHeader from '@tiptap/extension-table-header';
 import { goToNextCell, isInTable } from '@tiptap/pm/tables';
 
-function parseTextAlignAttr(element: HTMLElement): 'left' | 'center' | 'right' | null {
-  const raw = (element.style?.textAlign || element.getAttribute('align') || '').trim().toLowerCase();
-  if (raw === 'left' || raw === 'center' || raw === 'right') return raw;
+function parseColwidthAttr(element: HTMLElement): number[] | null {
+  const raw = element.getAttribute('colwidth') || element.getAttribute('data-colwidth');
+  if (raw) {
+    const parsed = raw
+      .split(',')
+      .map((w) => parseInt(w.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (parsed.length > 0) return parsed;
+  }
+  const row = element.parentElement;
+  const table = element.closest('table');
+  if (row && table) {
+    const cellIndex = Array.from(row.children).indexOf(element);
+    const colEl = table.querySelectorAll('colgroup > col')[cellIndex];
+    const widthAttr = colEl?.getAttribute('width');
+    if (widthAttr) {
+      const n = parseInt(widthAttr, 10);
+      if (Number.isFinite(n) && n > 0) return [n];
+    }
+  }
   return null;
 }
 
+/**
+ * Reuse TipTap 3.35's native `align` attribute (no duplicate textAlign field)
+ * and extend `colwidth.parseHTML` to accept both standard `colwidth` and legacy `data-colwidth`.
+ */
 export const CustomTableHeader = TableHeader.extend({
   addAttributes() {
+    const parentAttrs = this.parent?.() ?? {};
     return {
-      ...this.parent?.(),
-      textAlign: {
+      ...parentAttrs,
+      colwidth: {
+        ...(parentAttrs.colwidth ?? {}),
         default: null,
-        parseHTML: (element) => parseTextAlignAttr(element),
-        renderHTML: (attributes) => {
-          if (!attributes.textAlign) return {};
-          return { style: `text-align: ${attributes.textAlign}` };
-        },
+        parseHTML: (element: HTMLElement) => parseColwidthAttr(element),
       },
     };
   },
@@ -27,15 +46,13 @@ export const CustomTableHeader = TableHeader.extend({
 
 export const CustomTableCell = TableCell.extend({
   addAttributes() {
+    const parentAttrs = this.parent?.() ?? {};
     return {
-      ...this.parent?.(),
-      textAlign: {
+      ...parentAttrs,
+      colwidth: {
+        ...(parentAttrs.colwidth ?? {}),
         default: null,
-        parseHTML: (element) => parseTextAlignAttr(element),
-        renderHTML: (attributes) => {
-          if (!attributes.textAlign) return {};
-          return { style: `text-align: ${attributes.textAlign}` };
-        },
+        parseHTML: (element: HTMLElement) => parseColwidthAttr(element),
       },
     };
   },

@@ -108,7 +108,7 @@ import {
   CustomTableHeader,
 } from './editor/TableExtensions';
 import { TableHandlesOverlay } from './editor/TableHandlesOverlay';
-import { TotpTokenExtension } from './editor/TotpNodeView';
+import { TotpTokenExtension, formatRedactedTotpBadge } from './editor/TotpNodeView';
 import {
   EMPTY_TABLE_INFO,
   clearSelectedTableCells,
@@ -1332,7 +1332,13 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         }
 
         const { from, to, empty } = editor.state.selection;
-        const selectedPlain = empty ? '' : editor.state.doc.textBetween(from, to, '\n');
+        const selectedPlain = empty
+          ? ''
+          : editor.state.doc.textBetween(from, to, '\n', (leafNode) =>
+              leafNode.type.name === 'totpToken'
+                ? formatRedactedTotpBadge(String(leafNode.attrs?.label || ''))
+                : ''
+            );
 
         // 3. Table cell context
         if (editor.isActive('table') || Boolean(targetEl?.closest('table'))) {
@@ -2196,6 +2202,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
                   label: spec.label,
                   digits: spec.digits,
                   period: spec.period,
+                  algorithm: spec.algorithm,
                 },
               })
               .run();

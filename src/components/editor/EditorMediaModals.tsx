@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ImagePlus, Link2, ShieldCheck, Unlink, Upload, X } from 'lucide-react';
-import { generateTotpSync, parseTotpDeclaration } from '../../utils/totpUtils';
+import {
+  generateTotpSync,
+  parseTotpDeclaration,
+  sanitizeTotpLabel,
+  type TotpAlgorithm,
+} from '../../utils/totpUtils';
 
 interface ImageInsertModalProps {
   open: boolean;
@@ -371,7 +376,13 @@ export const LinkEditModal: React.FC<LinkEditModalProps> = ({
 
 interface TotpInsertModalProps {
   open: boolean;
-  onConfirm: (spec: { secret: string; label: string; digits: number; period: number }) => void;
+  onConfirm: (spec: {
+    secret: string;
+    label: string;
+    digits: number;
+    period: number;
+    algorithm: TotpAlgorithm;
+  }) => void;
   onClose: () => void;
 }
 
@@ -395,6 +406,7 @@ export const TotpInsertModal: React.FC<TotpInsertModalProps> = ({ open, onConfir
     return generateTotpSync(parsed.secret, {
       digits: parsed.digits,
       period: parsed.period,
+      algorithm: parsed.algorithm,
       timestampMs: nowMs,
     });
   }, [parsed, nowMs]);
@@ -405,9 +417,10 @@ export const TotpInsertModal: React.FC<TotpInsertModalProps> = ({ open, onConfir
     if (!parsed.valid) return;
     onConfirm({
       secret: parsed.secret,
-      label: labelInput.trim() || parsed.label,
+      label: sanitizeTotpLabel(labelInput) || parsed.label,
       digits: parsed.digits,
       period: parsed.period,
+      algorithm: parsed.algorithm,
     });
     onClose();
   };
@@ -524,6 +537,7 @@ export const TotpInsertModal: React.FC<TotpInsertModalProps> = ({ open, onConfir
                     <div>
                       <div className="text-[11px]" style={{ color: 'var(--md-muted)' }}>
                         校验通过 · 本地实时动态验证码
+                        {parsed.algorithm !== 'SHA1' ? ` (${parsed.algorithm})` : ''}
                       </div>
                       <div className="font-mono font-bold text-base tracking-wider tabular-nums">
                         {preview.formattedCode}
@@ -543,13 +557,21 @@ export const TotpInsertModal: React.FC<TotpInsertModalProps> = ({ open, onConfir
             </div>
           )}
 
-          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--md-muted)' }}>
-            纯本地离线计算（零联网传输），正文与表格单元格内均可直接使用；也可直接输入{' '}
+          <div
+            className="rounded-lg px-2.5 py-2 text-[11px] leading-relaxed"
+            style={{
+              backgroundColor: 'rgba(245, 158, 11, 0.08)',
+              border: '1px solid rgba(245, 158, 11, 0.35)',
+              color: 'var(--md-text)',
+            }}
+          >
+            <strong>安全提示：</strong>纯本地离线计算（支持 SHA1/SHA256/SHA512）。密钥将以{' '}
             <code className="px-1 py-0.5 rounded" style={{ backgroundColor: 'var(--md-surface)' }}>
               {'{{totp:密钥}}'}
             </code>{' '}
-            自动转换。导出 HTML / 打印 PDF 时会自动脱敏隐藏密钥。
-          </p>
+            保存在当前 `.md` 文档与本地存储中，<strong>请勿将含密钥的 `.md` 原文或云同步文档随意分享</strong>
+            ；导出 HTML、打印/PDF 及复制选区均会自动脱敏隐藏密钥。
+          </div>
 
           <div className="flex items-center justify-end gap-2 pt-1">
             <button

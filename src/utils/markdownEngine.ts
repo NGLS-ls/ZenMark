@@ -80,15 +80,30 @@ function preprocessMath(markdown: string): {
   // Strip mojian-table metadata comments cleanly before HTML export
   working = working.replace(/<!--\s*mojian-table:\s*\{[^\n]*?\}\s*-->/g, '');
 
-  // Redact inline TOTP declarations so raw 2FA secrets NEVER leak into exported HTML or printed PDF
-  working = working.replace(/\{\{\s*totp\s*:[^}\n]+\}\}/gi, (raw) => {
+  const buildRedactedBadge = (label?: string) => {
+    const badgeText = label ? `[2FA: ${label}]` : '[2FA 身份验证器]';
+    return {
+      badgeText,
+      html: `<span class="md-totp-redacted" style="display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:0.85em;border:1px solid var(--md-border);background:var(--md-surface);color:var(--md-muted);">${escapeHtml(badgeText)}</span>`,
+    };
+  };
+
+  // Redact inline TOTP declarations (including malformed multiline variants) so raw 2FA secrets NEVER leak
+  working = working.replace(/\{\{\s*totp\s*:[\s\S]*?\}\}/gi, (raw) => {
     const spec = parseTotpDeclaration(raw);
-    const badgeText = spec.label ? `[2FA: ${spec.label}]` : '[2FA 身份验证器]';
-    return store(
-      `<span class="md-totp-redacted" style="display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:0.85em;border:1px solid var(--md-border);background:var(--md-surface);color:var(--md-muted);">${escapeHtml(badgeText)}</span>`,
-      badgeText
-    );
+    const { badgeText, html } = buildRedactedBadge(spec.label);
+    return store(html, badgeText);
   });
+
+  // Redact raw `otpauth://totp/...` and `otpauth://hotp/...` URIs so pasted/typed seeds never leak in HTML export
+  working = working.replace(/otpauth:\/\/(?:totp|hotp)\/[^\s"'<>)\]]+/gi, (raw) => {
+    const spec = parseTotpDeclaration(raw);
+    const { badgeText, html } = buildRedactedBadge(spec.label);
+    return store(html, badgeText);
+  });
+
+  // Preserve explicit `<br>` / `<br/>` line breaks (e.g. Shift+Enter inside GFM table cells)
+  working = working.replace(/<br\s*\/?>/gi, (raw) => store('<br />', raw));
 
   // Preserve merged HTML <table> blocks safely in HTML export / print output
   working = working.replace(

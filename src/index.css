@@ -457,12 +457,23 @@ body,
   color: #d2a8ff;
 }
 
+.print-only-inline {
+  display: none;
+}
+
 @media print {
   .no-print {
     display: none !important;
   }
+  .print-only-inline {
+    display: inline-flex !important;
+  }
   .md-preview-prose {
     max-width: 100% !important;
+  }
+  .md-preview-prose .md-live-editor .tableWrapper {
+    padding: 0 !important;
+    overflow: visible !important;
   }
 }
 

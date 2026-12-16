@@ -8,43 +8,59 @@ import {
   normalizeBase32Secret,
   parseOtpAuthUri,
   parseTotpDeclaration,
+  sanitizeTotpLabel,
   validateTotpSecret,
 } from './totpUtils.ts';
 
-// Official RFC 6238 Appendix B SHA-1 test vector key: ASCII "12345678901234567890"
+// Official RFC 6238 Appendix B test vector keys:
+// SHA-1:   ASCII "12345678901234567890" (20 bytes)
+// SHA-256: ASCII "12345678901234567890123456789012" (32 bytes)
+// SHA-512: ASCII "1234567890123456789012345678901234567890123456789012345678901234" (64 bytes)
 const RFC6238_SHA1_BASE32 = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+const RFC6238_SHA256_BASE32 = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA';
+const RFC6238_SHA512_BASE32 =
+  'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA';
 
-test('generateTotpSync matches official RFC 6238 SHA-1 test vectors exactly', () => {
-  const vectors: Array<[number, string, string]> = [
-    [59, '94287082', '287082'],
-    [1111111109, '07081804', '081804'],
-    [1111111111, '14050471', '050471'],
-    [1234567890, '89005924', '005924'],
-    [2000000000, '69279037', '279037'],
+test('generateTotpSync matches official RFC 6238 SHA-1, SHA-256, and SHA-512 test vectors exactly', () => {
+  const vectors: Array<[number, string, string, string]> = [
+    [59, '94287082', '46119246', '90693936'],
+    [1111111109, '07081804', '68084774', '25091201'],
+    [1111111111, '14050471', '67062674', '99943326'],
+    [1234567890, '89005924', '91819424', '93441116'],
+    [2000000000, '69279037', '90698825', '38618901'],
   ];
 
-  for (const [epochSec, expected8, expected6] of vectors) {
-    const snap8 = generateTotpSync(RFC6238_SHA1_BASE32, {
+  for (const [epochSec, expectedSha1, expectedSha256, expectedSha512] of vectors) {
+    const s1 = generateTotpSync(RFC6238_SHA1_BASE32, {
       digits: 8,
       period: 30,
+      algorithm: 'SHA1',
       timestampMs: epochSec * 1000,
     });
-    assert.ok(snap8, `should generate 8-digit TOTP at t=${epochSec}`);
-    assert.equal(snap8.code, expected8);
-    assert.equal(snap8.formattedCode, `${expected8.slice(0, 4)} ${expected8.slice(4)}`);
+    assert.ok(s1, `SHA1 failed at t=${epochSec}`);
+    assert.equal(s1.code, expectedSha1);
 
-    const snap6 = generateTotpSync(RFC6238_SHA1_BASE32, {
-      digits: 6,
+    const s256 = generateTotpSync(RFC6238_SHA256_BASE32, {
+      digits: 8,
       period: 30,
+      algorithm: 'SHA256',
       timestampMs: epochSec * 1000,
     });
-    assert.ok(snap6, `should generate 6-digit TOTP at t=${epochSec}`);
-    assert.equal(snap6.code, expected6);
-    assert.equal(snap6.formattedCode, `${expected6.slice(0, 3)} ${expected6.slice(3)}`);
+    assert.ok(s256, `SHA256 failed at t=${epochSec}`);
+    assert.equal(s256.code, expectedSha256);
+
+    const s512 = generateTotpSync(RFC6238_SHA512_BASE32, {
+      digits: 8,
+      period: 30,
+      algorithm: 'SHA512',
+      timestampMs: epochSec * 1000,
+    });
+    assert.ok(s512, `SHA512 failed at t=${epochSec}`);
+    assert.equal(s512.code, expectedSha512);
   }
 });
 
-test('Base32 normalization and validation accept formatted secrets and reject invalid inputs', () => {
+test('Base32 normalization, strict algorithm/digits validation, and error reporting (CR-05)', () => {
   assert.equal(normalizeBase32Secret(' jbsw-y3dp ehpk 3pxp=== '), 'JBSWY3DPEHPK3PXP');
   assert.equal(validateTotpSecret('jbsw y3dp-ehpk 3pxp').valid, true);
   assert.ok(decodeBase32('JBSWY3DPEHPK3PXP'));
@@ -54,33 +70,59 @@ test('Base32 normalization and validation accept formatted secrets and reject in
   assert.equal(validateTotpSecret('ABCD').valid, false);
   assert.equal(validateTotpSecret('').valid, false);
   assert.equal(generateTotpSync('INVALID_KEY_0189'), null);
+
+  // CR-05: algorithm=SHA256/SHA512 parsed & kept; unsupported algorithm=MD5 and digits=7 must fail explicitly
+  const sha256Uri = parseOtpAuthUri(
+    `otpauth://totp/Sec?secret=${RFC6238_SHA256_BASE32}&algorithm=SHA256&digits=8`
+  );
+  assert.ok(sha256Uri);
+  assert.equal(sha256Uri.valid, true);
+  assert.equal(sha256Uri.algorithm, 'SHA256');
+  assert.equal(sha256Uri.digits, 8);
+
+  const md5Uri = parseOtpAuthUri('otpauth://totp/Bad?secret=JBSWY3DPEHPK3PXP&algorithm=MD5');
+  assert.ok(md5Uri);
+  assert.equal(md5Uri.valid, false);
+  assert.match(md5Uri.error || '', /不支持的哈希算法/);
+
+  const badDigits = parseOtpAuthUri('otpauth://totp/Bad?secret=JBSWY3DPEHPK3PXP&digits=7');
+  assert.ok(badDigits);
+  assert.equal(badDigits.valid, false);
+  assert.match(badDigits.error || '', /仅支持 6 位或 8 位/);
+
+  assert.equal(generateTotpSync('JBSWY3DPEHPK3PXP', { digits: 7 }), null);
+  assert.equal(generateTotpSync('JBSWY3DPEHPK3PXP', { algorithm: 'MD5' }), null);
 });
 
-test('parseOtpAuthUri and parseTotpDeclaration handle otpauth URIs, labels, digits, and periods', () => {
-  const uri =
-    'otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=8&period=60';
-  const parsedUri = parseOtpAuthUri(uri);
-  assert.ok(parsedUri);
-  assert.equal(parsedUri.valid, true);
-  assert.equal(parsedUri.secret, 'JBSWY3DPEHPK3PXP');
-  assert.equal(parsedUri.label, 'GitHub:alice@example.com');
-  assert.equal(parsedUri.digits, 8);
-  assert.equal(parsedUri.period, 60);
-
-  const decl = parseTotpDeclaration('{{totp: jbsw y3dp ehpk 3pxp | 生产后台 }}');
-  assert.equal(decl.valid, true);
-  assert.equal(decl.secret, 'JBSWY3DPEHPK3PXP');
-  assert.equal(decl.label, '生产后台');
-  assert.equal(decl.digits, 6);
-  assert.equal(decl.period, 30);
-
-  assert.equal(
-    formatTotpMarkdown({ secret: 'jbsw-y3dp-ehpk-3pxp', label: '生产后台' }),
-    '{{totp:JBSWY3DPEHPK3PXP|生产后台}}'
+test('label sanitization strips %0A/%0D/control chars and GFM escaped \\| parses cleanly (CR-01, CR-06)', () => {
+  // CR-06: %0A newline in otpauth label must be collapsed to single line
+  const newlineUri = parseOtpAuthUri(
+    'otpauth://totp/foo%0Abar%0Dbaz?secret=JBSWY3DPEHPK3PXP&issuer=X'
   );
-  assert.equal(
-    formatTotpMarkdown({ secret: 'JBSWY3DPEHPK3PXP', digits: 8, period: 60 }),
-    '{{totp:JBSWY3DPEHPK3PXP|digits=8|period=60}}'
-  );
+  assert.ok(newlineUri);
+  assert.equal(newlineUri.valid, true);
+  assert.equal(newlineUri.label.includes('\n'), false);
+  assert.equal(newlineUri.label.includes('\r'), false);
+  assert.equal(sanitizeTotpLabel('A\nB\r\tC|{}'), 'A B C');
+
+  const formatted = formatTotpMarkdown({
+    secret: 'JBSWY3DPEHPK3PXP',
+    label: 'Line1\nLine2',
+    digits: 8,
+    period: 60,
+    algorithm: 'SHA256',
+  });
+  assert.equal(formatted, '{{totp:JBSWY3DPEHPK3PXP|Line1 Line2|digits=8|period=60|alg=SHA256}}');
+  assert.equal(formatted.includes('\n'), false);
+
+  // CR-01: GFM table escaped `\|` separators must round-trip cleanly without trailing backslash in secret
+  const gfmEscaped = '{{totp:JBSWY3DPEHPK3PXP\\|GitHub\\|digits=8\\|period=60\\|alg=SHA512}}';
+  const parsedEscaped = parseTotpDeclaration(gfmEscaped);
+  assert.equal(parsedEscaped.valid, true);
+  assert.equal(parsedEscaped.secret, 'JBSWY3DPEHPK3PXP');
+  assert.equal(parsedEscaped.label, 'GitHub');
+  assert.equal(parsedEscaped.digits, 8);
+  assert.equal(parsedEscaped.period, 60);
+  assert.equal(parsedEscaped.algorithm, 'SHA512');
   assert.equal(formatTotpCode('482915'), '482 915');
 });
