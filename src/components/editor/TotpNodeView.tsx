@@ -187,10 +187,11 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
   // Inline editor popover when fixing an invalid key or editing inside Secret Mode
   if (editing) {
     return (
-      <NodeViewWrapper as="span" className="inline-flex align-middle" contentEditable={false}>
+      <NodeViewWrapper as="span" className="inline-flex max-w-full min-w-0 align-middle" contentEditable={false}>
         {printBadge}
         <span
-          className="no-print inline-flex flex-wrap items-center gap-1.5 align-middle rounded-lg px-2 py-1 my-0.5 text-xs shadow-sm"
+          data-testid="live-totp-edit"
+          className="no-print inline-flex flex-wrap items-center gap-1.5 align-middle max-w-full min-w-0 rounded-lg px-2 py-1 my-0.5 text-xs shadow-sm"
           style={{
             backgroundColor: 'var(--md-surface)',
             border: '1.5px solid var(--md-accent)',
@@ -216,7 +217,7 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
             }}
             placeholder="Base32 密钥或 otpauth:// 链接"
             aria-label="编辑身份验证器密钥"
-            className="px-1.5 py-0.5 rounded text-xs font-mono outline-none w-44"
+            className="px-1.5 py-0.5 rounded text-xs font-mono outline-none w-44 max-w-full min-w-0 flex-1"
             style={{
               backgroundColor: 'var(--md-bg)',
               border: '1px solid var(--md-border)',
@@ -240,37 +241,39 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
             }}
             placeholder="标签(可选)"
             aria-label="编辑身份验证器标签"
-            className="px-1.5 py-0.5 rounded text-xs outline-none w-24"
+            className="px-1.5 py-0.5 rounded text-xs outline-none w-24 max-w-full min-w-0"
             style={{
               backgroundColor: 'var(--md-bg)',
               border: '1px solid var(--md-border)',
               color: 'var(--md-text)',
             }}
           />
-          <button
-            type="button"
-            onClick={handleSaveEdit}
-            className="px-2 py-0.5 rounded text-[11px] font-medium text-white cursor-pointer"
-            style={{ backgroundColor: 'var(--md-accent)' }}
-          >
-            保存
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSecretDraft(secret);
-              setLabelDraft(label);
-              setEditing(false);
-            }}
-            className="px-1.5 py-0.5 rounded text-[11px] cursor-pointer"
-            style={{
-              backgroundColor: 'var(--md-bg)',
-              border: '1px solid var(--md-border)',
-              color: 'var(--md-muted)',
-            }}
-          >
-            取消
-          </button>
+          <span className="inline-flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleSaveEdit}
+              className="px-2 py-0.5 rounded text-[11px] font-medium text-white shrink-0 whitespace-nowrap cursor-pointer"
+              style={{ backgroundColor: 'var(--md-accent)' }}
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSecretDraft(secret);
+                setLabelDraft(label);
+                setEditing(false);
+              }}
+              className="px-1.5 py-0.5 rounded text-[11px] shrink-0 whitespace-nowrap cursor-pointer"
+              style={{
+                backgroundColor: 'var(--md-bg)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-muted)',
+              }}
+            >
+              取消
+            </button>
+          </span>
         </span>
       </NodeViewWrapper>
     );
@@ -279,7 +282,7 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
   // Invalid Secret Warning Pill
   if (!validation.valid || !snapshot) {
     return (
-      <NodeViewWrapper as="span" className="inline-flex align-middle" contentEditable={false}>
+      <NodeViewWrapper as="span" className="inline-flex max-w-full min-w-0 align-middle" contentEditable={false}>
         {printBadge}
         <span
           data-testid="live-totp-invalid"
@@ -289,7 +292,7 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
             setEditing(true);
           }}
           title={validation.error || '密钥格式无效，点击修改'}
-          className="no-print inline-flex items-center gap-1.5 align-middle rounded-lg px-2 py-0.5 mx-0.5 text-xs cursor-pointer select-none transition-opacity hover:opacity-90"
+          className="no-print inline-flex flex-wrap items-center gap-1.5 align-middle max-w-full min-w-0 rounded-lg px-2 py-0.5 mx-0.5 text-xs cursor-pointer select-none transition-opacity hover:opacity-90"
           style={{
             backgroundColor: 'rgba(220, 38, 38, 0.1)',
             border: '1px solid rgba(220, 38, 38, 0.45)',
@@ -297,8 +300,8 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
           }}
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span className="font-medium">密钥格式无效</span>
-          <span className="text-[10px] opacity-80 underline">点击修复</span>
+          <span className="font-medium whitespace-nowrap">密钥格式无效</span>
+          <span className="text-[10px] opacity-80 underline whitespace-nowrap">点击修复</span>
         </span>
       </NodeViewWrapper>
     );
@@ -308,66 +311,77 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
   if (mode === 'secret') {
     const cleanSecret = normalizeBase32Secret(secret) || secret;
     return (
-      <NodeViewWrapper as="span" className="inline-flex align-middle" contentEditable={false}>
+      <NodeViewWrapper as="span" className="inline-flex max-w-full min-w-0 align-middle" contentEditable={false}>
         {printBadge}
         <span
           data-testid="live-totp-secret"
-          className="no-print inline-flex items-center gap-1.5 align-middle rounded-lg px-2 py-0.5 mx-0.5 text-xs select-none"
+          className="no-print inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 align-middle max-w-full min-w-0 rounded-lg px-2 py-1 mx-0.5 text-xs select-none"
           style={{
             backgroundColor: 'var(--md-surface)',
             border: selected ? '1.5px solid var(--md-accent)' : '1px solid var(--md-border)',
             color: 'var(--md-text)',
           }}
         >
-          <KeyRound className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--md-accent)' }} />
-          {label && (
-            <span
-              className="text-[11px] font-medium pr-1"
-              style={{ color: 'var(--md-muted)', borderRight: '1px solid var(--md-border)' }}
+          <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
+            <KeyRound className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--md-accent)' }} />
+            {label && (
+              <span
+                title={label}
+                className="text-[11px] font-medium pr-1 shrink-0 max-w-[7rem] truncate"
+                style={{ color: 'var(--md-muted)', borderRight: '1px solid var(--md-border)' }}
+              >
+                {label}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleCopySecret}
+              title={`点击复制原始密钥：${cleanSecret}`}
+              aria-label="点击复制原始密钥"
+              className="inline-flex items-center gap-1 min-w-0 max-w-full font-mono text-[11px] tracking-wide cursor-pointer hover:opacity-80 text-left"
             >
-              {label}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={handleCopySecret}
-            title="点击复制原始密钥"
-            className="font-mono text-[11px] tracking-wide cursor-pointer hover:opacity-80"
-          >
-            {cleanSecret}
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setEditing(true);
-            }}
-            className="px-1 py-0.5 rounded text-[10px] cursor-pointer hover:opacity-80"
-            style={{
-              backgroundColor: 'var(--md-bg)',
-              border: '1px solid var(--md-border)',
-              color: 'var(--md-muted)',
-            }}
-            title="修改密钥或标签"
-          >
-            编辑
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setMode('code');
-            }}
-            title="切换为动态验证码形态"
-            aria-label="切换为动态验证码形态"
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-white cursor-pointer"
-            style={{ backgroundColor: 'var(--md-accent)' }}
-          >
-            <ShieldCheck className="w-3 h-3" />
-            验证码
-          </button>
+              <span className="truncate min-w-0 block">{cleanSecret}</span>
+              {copied ? (
+                <Check className="w-3 h-3 shrink-0 text-emerald-500" />
+              ) : (
+                <Copy className="w-3 h-3 shrink-0 opacity-50" />
+              )}
+            </button>
+          </span>
+          <span className="inline-flex flex-wrap items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setEditing(true);
+              }}
+              className="px-1.5 py-0.5 rounded text-[10px] shrink-0 whitespace-nowrap cursor-pointer hover:opacity-80"
+              style={{
+                backgroundColor: 'var(--md-bg)',
+                border: '1px solid var(--md-border)',
+                color: 'var(--md-muted)',
+              }}
+              title="修改密钥或标签"
+            >
+              编辑
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setMode('code');
+              }}
+              title="切换为动态验证码形态"
+              aria-label="切换为动态验证码形态"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium text-white shrink-0 whitespace-nowrap cursor-pointer"
+              style={{ backgroundColor: 'var(--md-accent)' }}
+            >
+              <ShieldCheck className="w-3 h-3 shrink-0" />
+              验证码
+            </button>
+          </span>
         </span>
       </NodeViewWrapper>
     );
@@ -381,11 +395,11 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
   const ringColor = urgent ? '#f59e0b' : 'var(--md-accent)';
 
   return (
-    <NodeViewWrapper as="span" className="inline-flex align-middle" contentEditable={false}>
+    <NodeViewWrapper as="span" className="inline-flex max-w-full min-w-0 align-middle" contentEditable={false}>
       {printBadge}
       <span
         data-testid="live-totp-code"
-        className="no-print inline-flex items-center gap-1.5 align-middle rounded-lg px-2 py-0.5 mx-0.5 text-xs select-none"
+        className="no-print inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 align-middle max-w-full min-w-0 rounded-lg px-2 py-0.5 mx-0.5 text-xs select-none"
         style={{
           backgroundColor: 'var(--md-surface)',
           border: selected ? '1.5px solid var(--md-accent)' : '1px solid var(--md-border)',
@@ -395,7 +409,8 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
         <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: ringColor }} />
         {label && (
           <span
-            className="text-[11px] font-medium pr-1"
+            title={label}
+            className="text-[11px] font-medium pr-1 shrink-0 max-w-[7rem] truncate"
             style={{ color: 'var(--md-muted)', borderRight: '1px solid var(--md-border)' }}
           >
             {label}
@@ -406,23 +421,23 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
           type="button"
           onClick={handleCopyCode}
           title="点击复制动态验证码"
-          className="inline-flex items-center gap-1 font-mono font-semibold tracking-wider tabular-nums cursor-pointer hover:opacity-80"
+          className="inline-flex items-center gap-1 font-mono font-semibold tracking-wider tabular-nums shrink-0 whitespace-nowrap cursor-pointer hover:opacity-80"
           style={{ color: urgent ? '#d97706' : 'var(--md-text)' }}
         >
           <span>{snapshot.formattedCode}</span>
           {copied ? (
-            <Check className="w-3 h-3 text-emerald-500" />
+            <Check className="w-3 h-3 shrink-0 text-emerald-500" />
           ) : (
-            <Copy className="w-3 h-3 opacity-55" />
+            <Copy className="w-3 h-3 shrink-0 opacity-55" />
           )}
         </button>
 
         <span
-          className="inline-flex items-center gap-0.5 tabular-nums text-[10px]"
+          className="inline-flex items-center gap-0.5 tabular-nums text-[10px] shrink-0 whitespace-nowrap"
           style={{ color: urgent ? '#d97706' : 'var(--md-muted)' }}
           title={`剩余 ${snapshot.remainingSeconds} 秒自动刷新${algorithm !== 'SHA1' ? ` (${algorithm})` : ''}`}
         >
-          <svg className="w-3.5 h-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden="true">
+          <svg className="w-3.5 h-3.5 -rotate-90 shrink-0" viewBox="0 0 16 16" aria-hidden="true">
             <circle
               cx="8"
               cy="8"
@@ -455,7 +470,7 @@ const TotpTokenComponent: React.FC<NodeViewProps> = ({ node, updateAttributes, s
           }}
           title="点击切换为密钥形态"
           aria-label="点击切换为密钥形态"
-          className="p-0.5 rounded cursor-pointer opacity-70 hover:opacity-100 transition-opacity"
+          className="p-0.5 rounded shrink-0 cursor-pointer opacity-70 hover:opacity-100 transition-opacity"
           style={{ color: 'var(--md-muted)' }}
         >
           <KeyRound className="w-3.5 h-3.5" />

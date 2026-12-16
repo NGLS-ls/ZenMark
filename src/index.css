@@ -226,6 +226,13 @@ body,
   margin-bottom: 0;
 }
 
+.md-live-editor .node-totpToken {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: middle;
+}
+
 .md-live-editor .selectedCell::after {
   content: '';
   position: absolute;
