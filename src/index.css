@@ -212,18 +212,21 @@ body,
 
 .md-live-editor th > p,
 .md-live-editor td > p {
-  margin: 0.25em 0;
+  margin: 0;
   text-align: inherit;
 }
 
-.md-live-editor th > p:first-child,
-.md-live-editor td > p:first-child {
+.md-live-editor th > :is(ul, ol, blockquote, pre),
+.md-live-editor td > :is(ul, ol, blockquote, pre) {
   margin-top: 0;
+  margin-bottom: 0;
 }
 
-.md-live-editor th > p:last-child,
-.md-live-editor td > p:last-child {
-  margin-bottom: 0;
+/* Space multiple blocks inside a cell without using :first-child/:last-child,
+   so ProseMirror's injected .column-resize-handle never changes row height on hover */
+.md-live-editor th > :not(.column-resize-handle) + :not(.column-resize-handle),
+.md-live-editor td > :not(.column-resize-handle) + :not(.column-resize-handle) {
+  margin-top: 0.35em;
 }
 
 .md-live-editor .node-totpToken {
