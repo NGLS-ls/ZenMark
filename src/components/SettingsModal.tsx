@@ -5,11 +5,8 @@ import {
   ArrowUpCircle,
   Cloud,
   Keyboard,
-  LogIn,
-  LogOut,
   Palette,
   Puzzle,
-  RefreshCw,
   RotateCcw,
   Sun,
   Moon,
@@ -33,6 +30,11 @@ import type { CustomPluginManifest, MoJianPlugin } from '../plugins/pluginApi';
 import type { AppUpdaterController } from '../hooks/useAppUpdater';
 import { PluginManagerPanel } from './PluginManagerPanel';
 import { UpdateCheckSection } from './UpdateCheckSection';
+import {
+  CloudSyncPanel,
+  type SelfHostedSyncController,
+} from './CloudSyncPanel';
+import type { SyncProviderChoice } from '../services/selfHostedSync';
 
 export type SettingsTab = 'theme' | 'shortcuts' | 'plugins' | 'sync' | 'update';
 
@@ -43,6 +45,8 @@ interface SettingsModalProps {
   user: User | null;
   syncState: SyncState;
   syncMessage: string;
+  syncProvider: SyncProviderChoice;
+  selfHostedSync: SelfHostedSyncController;
   allPlugins: MoJianPlugin[];
   enabledPluginIds: string[];
   customManifests: CustomPluginManifest[];
@@ -53,9 +57,11 @@ interface SettingsModalProps {
   onRemoveCustomPlugin: (pluginId: string) => void;
   onClose: () => void;
   onUpdatePrefs: (updater: (prev: WorkspacePreferences) => WorkspacePreferences) => void;
+  onSelectSyncProvider: (provider: SyncProviderChoice) => void;
   onSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onForceSync: () => Promise<void>;
+  onNotify?: (msg: string) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -65,6 +71,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   user,
   syncState,
   syncMessage,
+  syncProvider,
+  selfHostedSync,
   allPlugins,
   enabledPluginIds,
   customManifests,
@@ -75,9 +83,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRemoveCustomPlugin,
   onClose,
   onUpdatePrefs,
+  onSelectSyncProvider,
   onSignIn,
   onSignOut,
   onForceSync,
+  onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [recordingAction, setRecordingAction] = useState<ShortcutActionId | null>(null);
@@ -600,70 +610,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {activeTab === 'sync' && (
               <section className="space-y-5">
-                <div>
-                  <h3 className="text-sm font-semibold">跨端云同步（Windows / Android）</h3>
-                  <p className="text-xs mt-1 leading-relaxed" style={{ color: 'var(--md-muted)' }}>
-                    使用 Google 账号登录后，您的全部 Markdown 文档、主题配色与自定义快捷键都将通过 Firebase Firestore 实时同步至多端设备。
-                  </p>
-                </div>
-
-                <div
-                  className="p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                  style={{
-                    backgroundColor: 'var(--md-surface)',
-                    border: '1px solid var(--md-border)',
-                  }}
-                >
-                  <div className="space-y-1">
-                    <div className="text-sm font-medium">
-                      {user ? user.displayName || user.email || '已登录用户' : '当前为本地离线模式'}
-                    </div>
-                    <div className="text-xs" style={{ color: 'var(--md-muted)' }}>
-                      {user
-                        ? `${user.email || ''} · 状态：${syncMessage || (syncState === 'synced' ? '已与云端同步' : '同步中')}`
-                        : '登录后自动合并本地文档并在 Windows 与 Android 间实时同步'}
-                    </div>
-                  </div>
-
-                  {user ? (
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void onForceSync()}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap"
-                        style={{
-                          backgroundColor: 'var(--md-bg)',
-                          border: '1px solid var(--md-border)',
-                        }}
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        立即同步
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void onSignOut()}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap text-red-600 dark:text-red-400"
-                        style={{
-                          backgroundColor: 'var(--md-bg)',
-                          border: '1px solid var(--md-border)',
-                        }}
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        退出登录
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void onSignIn()}
-                      className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-lg text-white cursor-pointer whitespace-nowrap shrink-0"
-                      style={{ backgroundColor: 'var(--md-accent)' }}
-                    >
-                      <LogIn className="w-4 h-4" />
-                      使用 Google 账号开启云同步
-                    </button>
-                  )}
-                </div>
+                <CloudSyncPanel
+                  selectedProvider={syncProvider}
+                  onSelectProvider={onSelectSyncProvider}
+                  user={user}
+                  syncState={syncState}
+                  syncMessage={syncMessage}
+                  selfHosted={selfHostedSync}
+                  onSignInFirebase={onSignIn}
+                  onSignOutFirebase={onSignOut}
+                  onForceSync={onForceSync}
+                  onNotify={onNotify}
+                />
               </section>
             )}
 

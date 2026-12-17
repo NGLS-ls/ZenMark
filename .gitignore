@@ -12,3 +12,9 @@ coverage/
 *.keystore
 .env*
 !.env.example
+server/zenmark-sync
+server/zenmark-sync.exe
+server/zenmark-sync-*
+server/*.db
+server/*.db-*
+server/data/

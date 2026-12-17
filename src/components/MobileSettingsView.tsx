@@ -7,13 +7,10 @@ import {
   Cloud,
   Download,
   FileText,
-  LogIn,
-  LogOut,
   Moon,
   Palette,
   Printer,
   Puzzle,
-  RefreshCw,
   Sun,
 } from 'lucide-react';
 import type {
@@ -27,6 +24,11 @@ import { THEME_PRESETS } from '../utils/themes';
 import type { AppUpdaterController } from '../hooks/useAppUpdater';
 import { PluginManagerPanel } from './PluginManagerPanel';
 import { UpdateCheckSection } from './UpdateCheckSection';
+import {
+  CloudSyncPanel,
+  type SelfHostedSyncController,
+} from './CloudSyncPanel';
+import type { SyncProviderChoice } from '../services/selfHostedSync';
 
 type MobileSubPage = 'root' | 'theme' | 'plugins' | 'sync' | 'export';
 
@@ -35,6 +37,8 @@ interface MobileSettingsViewProps {
   user: User | null;
   syncState: SyncState;
   syncMessage: string;
+  syncProvider: SyncProviderChoice;
+  selfHostedSync: SelfHostedSyncController;
   allPlugins: MoJianPlugin[];
   enabledPluginIds: string[];
   customManifests: CustomPluginManifest[];
@@ -45,9 +49,11 @@ interface MobileSettingsViewProps {
   onRemoveCustomPlugin: (pluginId: string) => void;
   onUpdatePrefs: (updater: (prev: WorkspacePreferences) => WorkspacePreferences) => void;
   onToggleDarkMode: () => void;
+  onSelectSyncProvider: (provider: SyncProviderChoice) => void;
   onSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onForceSync: () => Promise<void>;
+  onNotify?: (msg: string) => void;
   onExportMd: () => void;
   onExportHtml: () => void;
   onPrintPdf: () => void;
@@ -65,6 +71,8 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
   user,
   syncState,
   syncMessage,
+  syncProvider,
+  selfHostedSync,
   allPlugins,
   enabledPluginIds,
   customManifests,
@@ -75,9 +83,11 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
   onRemoveCustomPlugin,
   onUpdatePrefs,
   onToggleDarkMode,
+  onSelectSyncProvider,
   onSignIn,
   onSignOut,
   onForceSync,
+  onNotify,
   onExportMd,
   onExportHtml,
   onPrintPdf,
@@ -210,7 +220,11 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
                     {
                       id: 'sync' as const,
                       title: '云端同步',
-                      subtitle: user ? user.email || '已开启实时同步' : '本地离线保存',
+                      subtitle: selfHostedSync.connected
+                        ? `自建零明文 · ${selfHostedSync.username}`
+                        : user
+                          ? `Firebase · ${user.email || '已开启实时同步'}`
+                          : '本地离线保存（支持自建 VPS / Firebase）',
                       icon: <Cloud className="w-4 h-4" style={{ color: 'var(--md-accent)' }} />,
                     },
                     {
@@ -417,66 +431,19 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
               transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               className="p-4 space-y-4"
             >
-              <div
-                className="p-4 rounded-2xl space-y-4"
-                style={{
-                  backgroundColor: 'var(--md-surface)',
-                  border: '1px solid var(--md-border)',
-                }}
-              >
-                <div className="space-y-1">
-                  <div className="text-sm font-semibold">
-                    {user ? user.displayName || user.email || '已登录账号' : '当前为本地离线模式'}
-                  </div>
-                  <p className="text-xs leading-relaxed" style={{ color: 'var(--md-muted)' }}>
-                    {user
-                      ? `${user.email || ''} · ${syncMessage || (syncState === 'synced' ? '已实时同步' : '同步中')}`
-                      : '登录后自动与 Windows 桌面端实时同步全部文档与主题设置。'}
-                  </p>
-                </div>
-
-                {user ? (
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.96 }}
-                      onClick={() => void onForceSync()}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--md-bg)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                      立即同步
-                    </motion.button>
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.96 }}
-                      onClick={() => void onSignOut()}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl cursor-pointer text-red-600 dark:text-red-400"
-                      style={{
-                        backgroundColor: 'var(--md-bg)',
-                        border: '1px solid var(--md-border)',
-                      }}
-                    >
-                      <LogOut className="w-4 h-4" />
-                      退出登录
-                    </motion.button>
-                  </div>
-                ) : (
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.97 }}
-                    onClick={() => void onSignIn()}
-                    className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-xl text-white cursor-pointer"
-                    style={{ backgroundColor: 'var(--md-accent)' }}
-                  >
-                    <LogIn className="w-4 h-4" />
-                    使用 Google 账号开启云同步
-                  </motion.button>
-                )}
-              </div>
+              <CloudSyncPanel
+                compact
+                selectedProvider={syncProvider}
+                onSelectProvider={onSelectSyncProvider}
+                user={user}
+                syncState={syncState}
+                syncMessage={syncMessage}
+                selfHosted={selfHostedSync}
+                onSignInFirebase={onSignIn}
+                onSignOutFirebase={onSignOut}
+                onForceSync={onForceSync}
+                onNotify={onNotify}
+              />
             </motion.div>
           )}
 

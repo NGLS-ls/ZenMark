@@ -67,6 +67,12 @@ export interface OpenedLocalMarkdownFile {
   content: string;
 }
 
+export interface MojianSyncCredentialsBridge {
+  getCredentials: () => Promise<Record<string, unknown> | null>;
+  saveCredentials: (creds: Record<string, unknown>) => Promise<{ ok: boolean; encrypted: boolean }>;
+  clearCredentials: () => Promise<{ ok: boolean }>;
+}
+
 export interface MojianDesktopBridge {
   isElectron: boolean;
   openMarkdownFile: () => Promise<OpenedLocalMarkdownFile | null>;
@@ -80,6 +86,7 @@ export interface MojianDesktopBridge {
   consumePendingFiles?: () => Promise<OpenedLocalMarkdownFile[]>;
   onFileOpened?: (callback: (payload: OpenedLocalMarkdownFile) => void) => () => void;
   updater?: MojianUpdaterBridge;
+  sync?: MojianSyncCredentialsBridge;
 }
 
 declare global {

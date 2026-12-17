@@ -31,4 +31,9 @@ contextBridge.exposeInMainWorld('mojianDesktop', {
       };
     },
   },
+  sync: {
+    getCredentials: () => ipcRenderer.invoke('sync:getCredentials'),
+    saveCredentials: (creds) => ipcRenderer.invoke('sync:saveCredentials', creds),
+    clearCredentials: () => ipcRenderer.invoke('sync:clearCredentials'),
+  },
 });

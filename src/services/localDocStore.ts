@@ -72,8 +72,9 @@ export function loadEnabledPluginIds(): string[] {
 }
 
 const IDB_NAME = 'mojian_local_store_v1';
-const IDB_VERSION = 1;
+const IDB_VERSION = 2;
 const STORE_NAME = 'workspace';
+const BLOBS_STORE_NAME = 'blobs';
 const DOCS_RECORD_KEY = 'documents';
 
 function openLocalStoreDb(): Promise<IDBDatabase | null> {
@@ -87,6 +88,9 @@ function openLocalStoreDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME);
+        }
+        if (!db.objectStoreNames.contains(BLOBS_STORE_NAME)) {
+          db.createObjectStore(BLOBS_STORE_NAME);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -179,4 +183,56 @@ export function mergeHydratedDocs(
     return b.updatedAt - a.updatedAt;
   });
   return merged.length > 0 ? merged : currentDocs;
+}
+
+/**
+ * Local IndexedDB cache for decrypted self-hosted image blobs (`zenmark-blob://<id>` -> data URL)
+ * so repeated sync pulls never re-download immutable images.
+ */
+export async function loadCachedBlobDataUrl(blobId: string): Promise<string | null> {
+  const db = await openLocalStoreDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BLOBS_STORE_NAME, 'readonly');
+      const store = tx.objectStore(BLOBS_STORE_NAME);
+      const req = store.get(blobId);
+      req.onsuccess = () => {
+        resolve(typeof req.result === 'string' ? req.result : null);
+      };
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => db.close();
+      tx.onerror = () => db.close();
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function saveCachedBlobDataUrl(blobId: string, dataUrl: string): Promise<boolean> {
+  const db = await openLocalStoreDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BLOBS_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(BLOBS_STORE_NAME);
+      store.put(dataUrl, blobId);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
 }

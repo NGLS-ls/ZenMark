@@ -1,0 +1,25 @@
+[Unit]
+Description=ZenMark Zero-Plaintext E2EE Sync Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zenmark
+Group=zenmark
+EnvironmentFile=/etc/zenmark-sync.env
+ExecStart=/usr/local/bin/zenmark-sync
+Restart=on-failure
+RestartSec=3
+
+# Memory & security hardening for 1C/1G VPS
+MemoryMax=128M
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/zenmark-sync
+
+[Install]
+WantedBy=multi-user.target

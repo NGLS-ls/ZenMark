@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
@@ -173,7 +173,7 @@ function installSecurityHeaders() {
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' data: https://fonts.gstatic.com",
     "img-src 'self' data: blob: https: http:",
-    `connect-src 'self'${connectExtra} https://api.github.com https://github.com https://*.githubusercontent.com https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com wss://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com`,
+    `connect-src 'self'${connectExtra} https: wss:`,
     "worker-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'self'",
@@ -421,6 +421,59 @@ function registerIpcHandlers() {
   ipcMain.handle('updater:openExternalUrl', async (event, rawUrl) => {
     assertTrustedSender(event);
     return openExternalUrl(rawUrl);
+  });
+
+  // ==================== Self-Hosted E2EE Sync Secure Credentials IPC ====================
+
+  const getSyncCredsFilePath = () => path.join(app.getPath('userData'), 'sync-credentials.json');
+
+  ipcMain.handle('sync:getCredentials', async (event) => {
+    assertTrustedSender(event);
+    try {
+      const filePath = getSyncCredsFilePath();
+      if (!fs.existsSync(filePath)) return null;
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!raw || typeof raw !== 'object') return null;
+      if (raw.encrypted && typeof raw.payload === 'string') {
+        if (!safeStorage.isEncryptionAvailable()) return null;
+        const decrypted = safeStorage.decryptString(Buffer.from(raw.payload, 'base64'));
+        return JSON.parse(decrypted);
+      }
+      return raw.plain ?? null;
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('sync:saveCredentials', async (event, creds) => {
+    assertTrustedSender(event);
+    if (!creds || typeof creds !== 'object') {
+      throw new Error('无效的同步凭据载荷');
+    }
+    const filePath = getSyncCredsFilePath();
+    const serialized = JSON.stringify(creds);
+    let record;
+    if (safeStorage.isEncryptionAvailable()) {
+      const encBuf = safeStorage.encryptString(serialized);
+      record = { encrypted: true, payload: encBuf.toString('base64') };
+    } else {
+      record = { encrypted: false, plain: creds };
+    }
+    fs.writeFileSync(filePath, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
+    return { ok: true, encrypted: record.encrypted };
+  });
+
+  ipcMain.handle('sync:clearCredentials', async (event) => {
+    assertTrustedSender(event);
+    try {
+      const filePath = getSyncCredsFilePath();
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+    return { ok: true };
   });
 }
 

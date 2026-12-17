@@ -1,0 +1,19 @@
+tw1.nglsls.site {
+	encode zstd gzip
+
+	request_body {
+		max_size 12MB
+	}
+
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+
+	log {
+		output file /var/log/caddy/zenmark-sync.log {
+			roll_size 10mb
+			roll_keep 3
+			roll_keep_for 168h
+		}
+	}
+}

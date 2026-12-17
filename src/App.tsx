@@ -72,6 +72,19 @@ import {
   savePreferencesToCloud,
   subscribeUserDocuments,
 } from './services/cloudSync';
+import {
+  SelfHostedSyncClient,
+  loadPreferredSyncProvider,
+  loadSelfHostedCredentials,
+  loadSelfHostedSyncMeta,
+  savePreferredSyncProvider,
+  saveSelfHostedSyncMeta,
+  type SelfHostedLoginParams,
+  type SelfHostedStorageStats,
+  type SelfHostedSyncMeta,
+  type SyncProviderChoice,
+} from './services/selfHostedSync';
+import type { SelfHostedSyncController } from './components/CloudSyncPanel';
 import { PluginRegistry, compileCustomManifest } from './plugins/pluginManager';
 import type { CustomPluginManifest, PluginCommandContext } from './plugins/pluginApi';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -168,11 +181,30 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('theme');
 
-  // Firebase Auth & Cloud Sync state
+  // Dual Cloud Sync state (Self-Hosted Zero-Plaintext VPS + Firebase)
+  const [syncProvider, setSyncProvider] = useState<SyncProviderChoice>(() =>
+    loadPreferredSyncProvider()
+  );
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [syncState, setSyncState] = useState<SyncState>('local');
   const [syncMessage, setSyncMessage] = useState<string>('本地已保存');
+
+  const selfHostedClientRef = useRef<SelfHostedSyncClient | null>(null);
+  if (!selfHostedClientRef.current) {
+    selfHostedClientRef.current = new SelfHostedSyncClient();
+  }
+  const selfHostedMetaRef = useRef<SelfHostedSyncMeta>(loadSelfHostedSyncMeta());
+  const selfHostedPullingRef = useRef<boolean>(false);
+
+  const [selfHostedConnected, setSelfHostedConnected] = useState<boolean>(false);
+  const [selfHostedConnecting, setSelfHostedConnecting] = useState<boolean>(false);
+  const [selfHostedWsConnected, setSelfHostedWsConnected] = useState<boolean>(false);
+  const [selfHostedUrl, setSelfHostedUrl] = useState<string>('');
+  const [selfHostedUsername, setSelfHostedUsername] = useState<string>('');
+  const [selfHostedPassphrase, setSelfHostedPassphrase] = useState<string>('');
+  const [selfHostedStats, setSelfHostedStats] = useState<SelfHostedStorageStats | null>(null);
+  const [selfHostedError, setSelfHostedError] = useState<string>('');
 
   const isOnline = useOnlineStatus();
 
@@ -350,18 +382,233 @@ export default function App() {
     };
   }, [showToast]);
 
+  const handleSelectSyncProvider = useCallback((provider: SyncProviderChoice) => {
+    setSyncProvider(provider);
+    savePreferredSyncProvider(provider);
+  }, []);
+
   // Firebase Auth listener
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
-      if (!firebaseUser) {
+      if (!firebaseUser && !selfHostedClientRef.current?.isConnected) {
         setSyncState('local');
         setSyncMessage('本地已保存');
       }
     });
     return unsub;
   }, []);
+
+  // Refresh Self-Hosted storage quota stats
+  const refreshSelfHostedStats = useCallback(async () => {
+    const client = selfHostedClientRef.current;
+    if (!client?.isConnected) return;
+    try {
+      const nextStats = await client.getStorageStats();
+      setSelfHostedStats(nextStats);
+    } catch {
+      // Non-fatal stats error
+    }
+  }, []);
+
+  // Incremental delta pull from Self-Hosted Zero-Plaintext VPS
+  const pullSelfHostedDelta = useCallback(
+    async (opts?: { full?: boolean; silent?: boolean }) => {
+      const client = selfHostedClientRef.current;
+      if (!client?.isConnected || selfHostedPullingRef.current) return;
+      selfHostedPullingRef.current = true;
+      if (!opts?.silent) {
+        setSyncState('syncing');
+        setSyncMessage('正在解密拉取云端变更...');
+      }
+      try {
+        const sinceRev = opts?.full ? 0 : selfHostedMetaRef.current.lastPulledRev || 0;
+        const delta = await client.pullDelta(sinceRev);
+        const nextMeta: SelfHostedSyncMeta = {
+          lastPulledRev: Math.max(selfHostedMetaRef.current.lastPulledRev, delta.globalRev),
+          docRevs: { ...selfHostedMetaRef.current.docRevs },
+        };
+
+        const deletedSet = new Set(delta.deletedDocIds);
+        for (const delId of delta.deletedDocIds) {
+          delete nextMeta.docRevs[delId];
+          delete lastSavedCloudHashRef.current[delId];
+        }
+
+        for (const { doc: remoteDoc, rev } of delta.updatedDocs) {
+          nextMeta.docRevs[remoteDoc.id] = rev;
+        }
+
+        if (delta.updatedDocs.length > 0 || deletedSet.size > 0) {
+          setDocs((prevLocal) => {
+            const map = new Map<string, MarkdownDoc>();
+            for (const d of prevLocal) {
+              if (deletedDocIdsRef.current.has(d.id) || deletedSet.has(d.id)) continue;
+              map.set(d.id, d);
+            }
+            for (const { doc: remoteDoc } of delta.updatedDocs) {
+              if (deletedDocIdsRef.current.has(remoteDoc.id)) continue;
+              const existing = map.get(remoteDoc.id);
+              if (!existing || remoteDoc.updatedAt >= existing.updatedAt) {
+                map.set(remoteDoc.id, remoteDoc);
+                lastSavedCloudHashRef.current[remoteDoc.id] = docCloudHash(remoteDoc);
+              }
+            }
+            const nextList = Array.from(map.values()).sort((a, b) => {
+              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+              return b.updatedAt - a.updatedAt;
+            });
+            return nextList.length > 0 ? nextList : prevLocal;
+          });
+        }
+
+        if (delta.preferences) {
+          const remotePrefs = delta.preferences;
+          setPrefs((prev) => ({
+            ...prev,
+            ...remotePrefs,
+            customTheme: { ...prev.customTheme, ...remotePrefs.customTheme },
+            shortcuts: { ...DEFAULT_SHORTCUTS, ...(remotePrefs.shortcuts || prev.shortcuts) },
+          }));
+        }
+
+        selfHostedMetaRef.current = nextMeta;
+        saveSelfHostedSyncMeta(nextMeta);
+        setSyncState('synced');
+        setSyncMessage('已与自建 VPS 零明文同步');
+        void refreshSelfHostedStats();
+      } catch (err) {
+        setSyncState('error');
+        setSyncMessage(
+          err instanceof Error ? `自建同步异常：${err.message.slice(0, 56)}` : '自建同步拉取失败'
+        );
+      } finally {
+        selfHostedPullingRef.current = false;
+      }
+    },
+    [refreshSelfHostedStats]
+  );
+
+  // Push single document to Self-Hosted VPS with optimistic lock conflict-copy protection
+  const pushDocToSelfHosted = useCallback(
+    async (docItem: MarkdownDoc) => {
+      const client = selfHostedClientRef.current;
+      if (!client?.isConnected) return;
+      const baseRev = selfHostedMetaRef.current.docRevs[docItem.id];
+      const res = await client.pushDoc(docItem, baseRev);
+
+      if (res.conflict) {
+        const nextMeta: SelfHostedSyncMeta = {
+          lastPulledRev: Math.max(selfHostedMetaRef.current.lastPulledRev, res.rev),
+          docRevs: { ...selfHostedMetaRef.current.docRevs, [docItem.id]: res.rev },
+        };
+        selfHostedMetaRef.current = nextMeta;
+        saveSelfHostedSyncMeta(nextMeta);
+
+        const now = Date.now();
+        const conflictCopy: MarkdownDoc = {
+          ...docItem,
+          id: generateDocId(),
+          title: `${docItem.title} (冲突副本)`,
+          pinned: false,
+          filePath: undefined,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        setDocs((prev) => {
+          const updated = prev.map((d) =>
+            d.id === docItem.id && res.serverDoc ? res.serverDoc : d
+          );
+          if (res.serverDoc) {
+            lastSavedCloudHashRef.current[docItem.id] = docCloudHash(res.serverDoc);
+          }
+          return [conflictCopy, ...updated];
+        });
+
+        // Upload the conflict copy under its fresh ID so both versions are safely preserved
+        try {
+          const copyRes = await client.pushDoc(conflictCopy);
+          if (!copyRes.conflict) {
+            selfHostedMetaRef.current.docRevs[conflictCopy.id] = copyRes.rev;
+            selfHostedMetaRef.current.lastPulledRev = Math.max(
+              selfHostedMetaRef.current.lastPulledRev,
+              copyRes.rev
+            );
+            saveSelfHostedSyncMeta(selfHostedMetaRef.current);
+            lastSavedCloudHashRef.current[conflictCopy.id] = docCloudHash(conflictCopy);
+          }
+        } catch {
+          // Local conflict copy is already safely retained
+        }
+
+        showToast('检测到多端同时编辑冲突，已自动保存「冲突副本」');
+        return;
+      }
+
+      selfHostedMetaRef.current = {
+        lastPulledRev: Math.max(selfHostedMetaRef.current.lastPulledRev, res.rev),
+        docRevs: { ...selfHostedMetaRef.current.docRevs, [docItem.id]: res.rev },
+      };
+      saveSelfHostedSyncMeta(selfHostedMetaRef.current);
+      lastSavedCloudHashRef.current[docItem.id] = docCloudHash(docItem);
+    },
+    [showToast]
+  );
+
+  // Auto-restore Self-Hosted E2EE session on app boot
+  useEffect(() => {
+    let cancelled = false;
+    void loadSelfHostedCredentials().then(async (saved) => {
+      if (cancelled || !saved) return;
+      const client = selfHostedClientRef.current;
+      if (!client) return;
+      setSelfHostedConnecting(true);
+      setSelfHostedError('');
+      try {
+        const info = await client.restore(saved);
+        if (cancelled) return;
+        setSelfHostedUrl(info.serverUrl);
+        setSelfHostedUsername(info.username);
+        setSelfHostedPassphrase(saved.passphrase);
+        setSelfHostedConnected(true);
+        setSyncProvider('selfhosted');
+        await pullSelfHostedDelta({ silent: false });
+      } catch (err) {
+        if (!cancelled) {
+          setSelfHostedError(err instanceof Error ? err.message : '恢复自建同步会话失败');
+        }
+      } finally {
+        if (!cancelled) setSelfHostedConnecting(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pullSelfHostedDelta]);
+
+  // Self-Hosted WebSocket real-time push subscription
+  useEffect(() => {
+    const client = selfHostedClientRef.current;
+    if (!selfHostedConnected || !client?.isConnected || !isOnline) {
+      setSelfHostedWsConnected(false);
+      return;
+    }
+    const disconnect = client.connectWebSocket(
+      (remoteRev) => {
+        if (remoteRev > selfHostedMetaRef.current.lastPulledRev) {
+          void pullSelfHostedDelta({ silent: true });
+        }
+      },
+      (connected) => {
+        setSelfHostedWsConnected(connected);
+      }
+    );
+    return () => {
+      disconnect();
+    };
+  }, [selfHostedConnected, isOnline, pullSelfHostedDelta]);
 
   // Clear all pending cloud save timers on sign-out or unmount
   const clearAllCloudTimers = useCallback(() => {
@@ -377,8 +624,8 @@ export default function App() {
     return () => clearAllCloudTimers();
   }, [clearAllCloudTimers]);
 
-  // Firestore real-time document sync
-  const uid = user?.uid;
+  // Firestore real-time document sync (only active when Self-Hosted is NOT connected)
+  const uid = selfHostedConnected ? undefined : user?.uid;
   useEffect(() => {
     if (!authReady || !uid) {
       clearAllCloudTimers();
@@ -449,28 +696,38 @@ export default function App() {
     };
   }, [authReady, uid, clearAllCloudTimers]);
 
-  // Per-document debounced cloud saves (switching documents never cancels another doc's pending save)
+  // Per-document debounced cloud saves (routes cleanly to Self-Hosted E2EE OR Firebase)
   const scheduleDocCloudSave = useCallback(
     (docItem: MarkdownDoc) => {
-      if (!uid || !isOnline) return;
+      const useSelfHosted = selfHostedConnected && Boolean(selfHostedClientRef.current?.isConnected);
+      const useFirebase = !useSelfHosted && Boolean(uid);
+      if ((!useSelfHosted && !useFirebase) || !isOnline) return;
+
       const hash = docCloudHash(docItem);
       if (lastSavedCloudHashRef.current[docItem.id] === hash) return;
 
       const existingTimer = saveTimersRef.current.get(docItem.id);
       if (existingTimer) window.clearTimeout(existingTimer);
       setSyncState('syncing');
-      setSyncMessage('正在同步...');
+      setSyncMessage(useSelfHosted ? '正在加密同步...' : '正在同步...');
 
       const capturedUid = uid;
       const timerId = window.setTimeout(async () => {
         saveTimersRef.current.delete(docItem.id);
         if (deletedDocIdsRef.current.has(docItem.id)) return;
         try {
-          await saveDocumentToCloud(capturedUid, docItem);
-          lastSavedCloudHashRef.current[docItem.id] = hash;
+          if (useSelfHosted) {
+            await pushDocToSelfHosted(docItem);
+          } else if (capturedUid) {
+            await saveDocumentToCloud(capturedUid, docItem);
+            lastSavedCloudHashRef.current[docItem.id] = hash;
+          }
           if (saveTimersRef.current.size === 0) {
             setSyncState('synced');
-            setSyncMessage('已云端同步');
+            setSyncMessage(useSelfHosted ? '已与自建 VPS 零明文同步' : '已云端同步');
+            if (useSelfHosted) {
+              void refreshSelfHostedStats();
+            }
           }
         } catch (err) {
           setSyncState('error');
@@ -481,7 +738,7 @@ export default function App() {
       }, 1200);
       saveTimersRef.current.set(docItem.id, timerId);
     },
-    [uid, isOnline]
+    [selfHostedConnected, uid, isOnline, pushDocToSelfHosted, refreshSelfHostedStats]
   );
 
   const handleUpdatePrefs = useCallback(
@@ -489,16 +746,21 @@ export default function App() {
       const next = updater(prefsRef.current);
       prefsRef.current = next;
       setPrefs(next);
-      if (uid && isOnline) {
+      const useSelfHosted = selfHostedConnected && Boolean(selfHostedClientRef.current?.isConnected);
+      if ((useSelfHosted || uid) && isOnline) {
         if (prefSaveTimerRef.current) window.clearTimeout(prefSaveTimerRef.current);
         const capturedUid = uid;
         prefSaveTimerRef.current = window.setTimeout(() => {
           prefSaveTimerRef.current = null;
-          void savePreferencesToCloud(capturedUid, next).catch(() => undefined);
+          if (useSelfHosted) {
+            void selfHostedClientRef.current?.pushPreferences(next).catch(() => undefined);
+          } else if (capturedUid) {
+            void savePreferencesToCloud(capturedUid, next).catch(() => undefined);
+          }
         }, 1200);
       }
     },
-    [uid, isOnline]
+    [selfHostedConnected, uid, isOnline]
   );
 
   // Document CRUD (pure state updaters; cloud save scheduled cleanly outside setDocs)
@@ -582,12 +844,25 @@ export default function App() {
       if (activeDocIdRef.current === id) {
         setActiveDocId(nextDocs[0].id);
       }
-      if (uid && isOnline) {
+      if (selfHostedConnected && selfHostedClientRef.current?.isConnected && isOnline) {
+        delete selfHostedMetaRef.current.docRevs[id];
+        saveSelfHostedSyncMeta(selfHostedMetaRef.current);
+        void selfHostedClientRef.current
+          .deleteDoc(id)
+          .then((rev) => {
+            if (rev > selfHostedMetaRef.current.lastPulledRev) {
+              selfHostedMetaRef.current.lastPulledRev = rev;
+              saveSelfHostedSyncMeta(selfHostedMetaRef.current);
+            }
+            void refreshSelfHostedStats();
+          })
+          .catch(() => undefined);
+      } else if (uid && isOnline) {
         void deleteDocumentFromCloud(uid, id).catch(() => undefined);
       }
       showToast('文档已删除');
     },
-    [uid, isOnline, showToast]
+    [selfHostedConnected, uid, isOnline, showToast, refreshSelfHostedStats]
   );
 
   const handleTogglePin = useCallback(
@@ -933,10 +1208,117 @@ export default function App() {
     [activeDocId, handlePrintPdf]
   );
 
-  // Auth & manual sync
+  // Self-Hosted E2EE Login / Logout
+  const handleSelfHostedLogin = useCallback(
+    async (params: SelfHostedLoginParams) => {
+      const client = selfHostedClientRef.current;
+      if (!client) return;
+      setSelfHostedConnecting(true);
+      setSelfHostedError('');
+      try {
+        // Ensure strictly one active cloud sync provider at a time
+        if (auth.currentUser) {
+          await signOut(auth).catch(() => undefined);
+        }
+        clearAllCloudTimers();
+        const info = await client.login(params);
+        setSelfHostedUrl(info.serverUrl);
+        setSelfHostedUsername(info.username);
+        setSelfHostedPassphrase(params.passphrase);
+        setSelfHostedConnected(true);
+        handleSelectSyncProvider('selfhosted');
+
+        // Full bidirectional merge: pull existing encrypted docs from VPS, then push local-only docs
+        await pullSelfHostedDelta({ full: true });
+        for (const localDoc of docsRef.current) {
+          if (!selfHostedMetaRef.current.docRevs[localDoc.id]) {
+            await pushDocToSelfHosted(localDoc);
+          }
+        }
+        await client.pushPreferences(prefsRef.current).catch(() => undefined);
+        await refreshSelfHostedStats();
+        setSyncState('synced');
+        setSyncMessage('已与自建 VPS 零明文同步');
+        showToast('已连接自建零明文同步服务器');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '连接自建服务器失败';
+        setSelfHostedError(msg);
+        throw err;
+      } finally {
+        setSelfHostedConnecting(false);
+      }
+    },
+    [
+      clearAllCloudTimers,
+      handleSelectSyncProvider,
+      pullSelfHostedDelta,
+      pushDocToSelfHosted,
+      refreshSelfHostedStats,
+      showToast,
+    ]
+  );
+
+  const handleSelfHostedLogout = useCallback(async () => {
+    clearAllCloudTimers();
+    await selfHostedClientRef.current?.logout();
+    selfHostedMetaRef.current = { lastPulledRev: 0, docRevs: {} };
+    setSelfHostedConnected(false);
+    setSelfHostedWsConnected(false);
+    setSelfHostedPassphrase('');
+    setSelfHostedStats(null);
+    setSelfHostedError('');
+    setSyncState('local');
+    setSyncMessage('本地已保存');
+    showToast('已退出自建同步并切换回本地模式');
+  }, [clearAllCloudTimers, showToast]);
+
+  const selfHostedSyncController = useMemo<SelfHostedSyncController>(
+    () => ({
+      connected: selfHostedConnected,
+      connecting: selfHostedConnecting,
+      wsConnected: selfHostedWsConnected,
+      serverUrl: selfHostedUrl,
+      username: selfHostedUsername,
+      passphrase: selfHostedPassphrase,
+      stats: selfHostedStats,
+      error: selfHostedError,
+      login: handleSelfHostedLogin,
+      logout: handleSelfHostedLogout,
+      refreshStats: refreshSelfHostedStats,
+    }),
+    [
+      selfHostedConnected,
+      selfHostedConnecting,
+      selfHostedWsConnected,
+      selfHostedUrl,
+      selfHostedUsername,
+      selfHostedPassphrase,
+      selfHostedStats,
+      selfHostedError,
+      handleSelfHostedLogin,
+      handleSelfHostedLogout,
+      refreshSelfHostedStats,
+    ]
+  );
+
+  // Firebase Auth & manual sync
   const handleSignIn = async () => {
+    if (window.mojianDesktop?.isElectron || window.location.protocol === 'file:') {
+      showToast('桌面端暂不支持 Google 弹窗登录，请切换使用「自建 VPS 零明文同步」');
+      return;
+    }
+    const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } })
+      .Capacitor;
+    if (cap?.isNativePlatform?.()) {
+      showToast('Android 内置 WebView 禁止 Google 弹窗登录，请切换使用「自建 VPS 零明文同步」');
+      return;
+    }
     try {
+      if (selfHostedConnected) {
+        await handleSelfHostedLogout();
+      }
       await signInWithPopup(auth, googleProvider);
+      handleSelectSyncProvider('firebase');
       showToast('已登录 Google 账号，开始同步');
     } catch (err) {
       showToast(err instanceof Error ? `登录未完成：${err.message}` : '登录未完成');
@@ -950,6 +1332,7 @@ export default function App() {
 
   const handleForceSync = useCallback(async () => {
     const currentActive = activeDocRef.current;
+    const isAnyCloudConnected = selfHostedConnected || Boolean(uid);
     if (window.mojianDesktop?.saveMarkdownFile && currentActive?.filePath) {
       const res = await window.mojianDesktop.saveMarkdownFile(
         currentActive.title || 'document',
@@ -957,13 +1340,38 @@ export default function App() {
         currentActive.filePath
       );
       const saved = typeof res === 'boolean' ? res : res?.saved;
-      if (saved && !uid) {
+      if (saved && !isAnyCloudConnected) {
         showToast('已保存至本地文件');
         return;
       }
     }
+    if (selfHostedConnected && selfHostedClientRef.current?.isConnected) {
+      setSyncState('syncing');
+      setSyncMessage('正在执行零明文双向同步...');
+      try {
+        await pullSelfHostedDelta({ silent: true });
+        for (const d of docsRef.current) {
+          const hash = docCloudHash(d);
+          if (
+            lastSavedCloudHashRef.current[d.id] !== hash ||
+            !selfHostedMetaRef.current.docRevs[d.id]
+          ) {
+            await pushDocToSelfHosted(d);
+          }
+        }
+        await selfHostedClientRef.current.pushPreferences(prefsRef.current);
+        await refreshSelfHostedStats();
+        setSyncState('synced');
+        setSyncMessage('已与自建 VPS 零明文同步');
+        showToast('自建 VPS 零明文同步完成');
+      } catch (err) {
+        setSyncState('error');
+        setSyncMessage(err instanceof Error ? err.message.slice(0, 64) : '自建同步失败，请检查网络');
+      }
+      return;
+    }
     if (!uid) {
-      showToast('本地已自动保存；登录后可开启跨端云同步');
+      showToast('本地已自动保存；连接自建 VPS 或登录后可开启跨端云同步');
       return;
     }
     setSyncState('syncing');
@@ -980,7 +1388,14 @@ export default function App() {
       setSyncState('error');
       setSyncMessage(err instanceof Error ? err.message.slice(0, 64) : '同步失败，请检查网络连接');
     }
-  }, [uid, showToast]);
+  }, [
+    selfHostedConnected,
+    uid,
+    showToast,
+    pullSelfHostedDelta,
+    pushDocToSelfHosted,
+    refreshSelfHostedStats,
+  ]);
 
   const toggleDarkMode = useCallback(() => {
     handleUpdatePrefs((prev) => {
@@ -1378,6 +1793,8 @@ export default function App() {
                       user={user}
                       syncState={syncState}
                       syncMessage={syncMessage}
+                      syncProvider={syncProvider}
+                      selfHostedSync={selfHostedSyncController}
                       allPlugins={allPlugins}
                       enabledPluginIds={enabledPluginIds}
                       customManifests={customManifests}
@@ -1388,9 +1805,11 @@ export default function App() {
                       onRemoveCustomPlugin={handleRemoveCustomPlugin}
                       onUpdatePrefs={handleUpdatePrefs}
                       onToggleDarkMode={toggleDarkMode}
+                      onSelectSyncProvider={handleSelectSyncProvider}
                       onSignIn={handleSignIn}
                       onSignOut={handleSignOut}
                       onForceSync={handleForceSync}
+                      onNotify={showToast}
                       onExportMd={() => void handleExportMd()}
                       onExportHtml={() => void handleExportHtml()}
                       onPrintPdf={handlePrintPdf}
@@ -1608,11 +2027,23 @@ export default function App() {
                   type="button"
                   onClick={() => openSettingsAt('sync')}
                   aria-label="云端同步设置"
-                  title={user ? `已登录：${user.email || '云端同步中'}` : '开启云端同步'}
+                  title={
+                    selfHostedConnected
+                      ? `自建零明文同步：${selfHostedUrl}`
+                      : user
+                        ? `Firebase 同步：${user.email || '云端同步中'}`
+                        : '开启云端同步（自建 VPS / Firebase）'
+                  }
                   className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg cursor-pointer hover:opacity-75"
-                  style={{ color: user ? 'var(--md-accent)' : 'var(--md-muted)' }}
+                  style={{
+                    color: selfHostedConnected || user ? 'var(--md-accent)' : 'var(--md-muted)',
+                  }}
                 >
-                  {user ? <Cloud className="w-4 h-4" /> : <CloudOff className="w-4 h-4" />}
+                  {selfHostedConnected || user ? (
+                    <Cloud className="w-4 h-4" />
+                  ) : (
+                    <CloudOff className="w-4 h-4" />
+                  )}
                 </button>
 
                 <button
@@ -1833,6 +2264,8 @@ export default function App() {
                 user={user}
                 syncState={syncState}
                 syncMessage={syncMessage}
+                syncProvider={syncProvider}
+                selfHostedSync={selfHostedSyncController}
                 allPlugins={allPlugins}
                 enabledPluginIds={enabledPluginIds}
                 customManifests={customManifests}
@@ -1843,9 +2276,11 @@ export default function App() {
                 onRemoveCustomPlugin={handleRemoveCustomPlugin}
                 onClose={() => setSettingsOpen(false)}
                 onUpdatePrefs={handleUpdatePrefs}
+                onSelectSyncProvider={handleSelectSyncProvider}
                 onSignIn={handleSignIn}
                 onSignOut={handleSignOut}
                 onForceSync={handleForceSync}
+                onNotify={showToast}
               />
             </Suspense>
           )}
