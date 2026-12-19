@@ -203,6 +203,8 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
   ) {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
     const proseContainerRef = useRef<HTMLDivElement | null>(null);
+    const editorRef = useRef<ReturnType<typeof useEditor>>(null);
+    const hasUserSelectionRef = useRef<boolean>(false);
     const lastEmittedMarkdownRef = useRef<string>(markdown);
     const lastDocIdRef = useRef<string>(docId);
     const onChangeMarkdownRef = useRef(onChangeMarkdown);
@@ -211,16 +213,44 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const [scrollJump, setScrollJump] = useState<EditorScrollJumpState>({
       visible: false,
       direction: 'bottom',
+      target: 'bottom',
     });
+
+    const getCursorTopInDoc = useCallback((): number | null => {
+      const el = scrollContainerRef.current;
+      const ed = editorRef.current;
+      if (!el || !ed || ed.isDestroyed || !hasUserSelectionRef.current) return null;
+      try {
+        const pos = ed.state.selection.from;
+        const coords = ed.view.coordsAtPos(pos);
+        const containerRect = el.getBoundingClientRect();
+        return coords.top - containerRect.top + el.scrollTop;
+      } catch {
+        return null;
+      }
+    }, []);
 
     const updateScrollJumpState = useCallback(() => {
       const el = scrollContainerRef.current;
       if (!el) return;
-      const next = computeEditorScrollState(el.scrollTop, el.scrollHeight, el.clientHeight);
-      setScrollJump((prev) =>
-        prev.visible === next.visible && prev.direction === next.direction ? prev : next
+      const cursorTopInDoc = getCursorTopInDoc();
+      const next = computeEditorScrollState(
+        el.scrollTop,
+        el.scrollHeight,
+        el.clientHeight,
+        cursorTopInDoc
       );
-    }, []);
+      setScrollJump((prev) =>
+        prev.visible === next.visible &&
+        prev.direction === next.direction &&
+        prev.target === next.target &&
+        prev.cursorTargetScrollTop === next.cursorTargetScrollTop
+          ? prev
+          : next
+      );
+    }, [getCursorTopInDoc]);
+    const updateScrollJumpStateRef = useRef(updateScrollJumpState);
+    updateScrollJumpStateRef.current = updateScrollJumpState;
 
     useEffect(() => {
       const el = scrollContainerRef.current;
@@ -251,9 +281,22 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const handleScrollJumpClick = useCallback(() => {
       const el = scrollContainerRef.current;
       if (!el) return;
-      const targetTop = scrollJump.direction === 'top' ? 0 : el.scrollHeight;
-      el.scrollTo({ top: targetTop, behavior: 'smooth' });
-    }, [scrollJump.direction]);
+      // Re-evaluate live cursor position at click time so destination is always accurate
+      const liveState = computeEditorScrollState(
+        el.scrollTop,
+        el.scrollHeight,
+        el.clientHeight,
+        getCursorTopInDoc()
+      );
+      if (liveState.target === 'cursor' && typeof liveState.cursorTargetScrollTop === 'number') {
+        el.scrollTo({ top: liveState.cursorTargetScrollTop, behavior: 'smooth' });
+        editorRef.current?.commands.focus(undefined, { scrollIntoView: false });
+      } else if (liveState.target === 'top') {
+        el.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
+    }, [getCursorTopInDoc]);
 
     // Slash Command Palette state
     const [slashOpen, setSlashOpen] = useState(false);
@@ -599,10 +642,17 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
       onBlur: () => {
         flushPendingMarkdown();
       },
+      onFocus: () => {
+        hasUserSelectionRef.current = true;
+        updateScrollJumpStateRef.current();
+      },
       onSelectionUpdate: ({ editor: ed }) => {
+        hasUserSelectionRef.current = true;
         emitFormatStateRef.current(ed);
+        updateScrollJumpStateRef.current();
       },
     });
+    editorRef.current = editor;
 
     // Sync external document changes (switching documents, cloud sync merge, lint auto-fix, Find & Replace)
     useEffect(() => {
@@ -627,6 +677,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           plugins: editor.state.plugins,
         });
         editor.view.updateState(freshState);
+        hasUserSelectionRef.current = false;
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0;
         }
@@ -2188,14 +2239,26 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           />
         </div>
 
-        {/* Floating Scroll Jump Arrow: Jump to Bottom -> flips to Jump to Top when at bottom */}
+        {/* Floating Scroll Jump Arrow: Down -> Bottom; Up -> Cursor (if above bottom section) or Top */}
         {scrollJump.visible && (
           <button
             type="button"
             data-testid="editor-scroll-jump-btn"
             onClick={handleScrollJumpClick}
-            aria-label={scrollJump.direction === 'top' ? '移动到文档最上方' : '移动到文档最下方'}
-            title={scrollJump.direction === 'top' ? '移动到最上方' : '移动到最下方'}
+            aria-label={
+              scrollJump.target === 'cursor'
+                ? '跳转到光标所在地'
+                : scrollJump.direction === 'top'
+                  ? '移动到文档最上方'
+                  : '移动到文档最下方'
+            }
+            title={
+              scrollJump.target === 'cursor'
+                ? '跳转到光标位置'
+                : scrollJump.direction === 'top'
+                  ? '移动到最上方'
+                  : '移动到最下方'
+            }
             className="no-print absolute right-4 bottom-20 md:right-6 md:bottom-6 z-20 w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all duration-150 cursor-pointer hover:scale-105 active:scale-95"
             style={{
               backgroundColor: 'var(--md-surface)',

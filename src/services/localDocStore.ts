@@ -1,4 +1,5 @@
 import type { MarkdownDoc, WorkspacePreferences } from '../types/editor';
+import type { OpenedLocalMarkdownFile } from '../types/updater';
 import type { CustomPluginManifest } from '../plugins/pluginApi';
 import { DEFAULT_CUSTOM_THEME } from '../utils/themes';
 import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
@@ -157,8 +158,219 @@ export async function saveDocsToIndexedDb(docs: MarkdownDoc[]): Promise<boolean>
 }
 
 /**
- * Merge fast-boot localStorage docs with IndexedDB hydrated docs, keeping whichever copy is newer per ID
- * (and preserving any large documents that only fit in IndexedDB).
+ * Canonicalize a local disk path across Windows (`\\?\`, mixed slashes, case) and POSIX
+ * so repeated opens of the exact same file always resolve to a single unique key.
+ */
+export function normalizeLocalFilePath(fp?: string): string {
+  if (!fp || typeof fp !== 'string') return '';
+  const stripped = fp
+    .trim()
+    .replace(/^\\\\\?\\/, '')
+    .replace(/^\/\/\?\//, '')
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/, '');
+  return stripped.toLowerCase();
+}
+
+function normalizedDocTitleKey(title?: string): string {
+  return String(title || '')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Deduplicate local-file entries so the same disk file never appears multiple times in the list:
+ * 1. Entries sharing the same normalized `filePath` collapse into the newest/pinned canonical entry.
+ * 2. Cloud-synced orphan copies in `本地文件` that lost `filePath` collapse into the matching
+ *    `filePath`-bound entry of the same title (preserving edits if newer).
+ */
+export function dedupeLocalDocs(docs: MarkdownDoc[]): {
+  docs: MarkdownDoc[];
+  removedIds: string[];
+} {
+  const removedIds: string[] = [];
+  const byPath = new Map<string, MarkdownDoc>();
+  const noPathDocs: MarkdownDoc[] = [];
+
+  for (const d of docs) {
+    const key = normalizeLocalFilePath(d.filePath);
+    if (!key) {
+      noPathDocs.push(d);
+      continue;
+    }
+    const existing = byPath.get(key);
+    if (!existing) {
+      byPath.set(key, d);
+    } else {
+      const incomingWins =
+        d.updatedAt > existing.updatedAt ||
+        (d.updatedAt === existing.updatedAt && d.pinned && !existing.pinned);
+      const winner = incomingWins ? d : existing;
+      const loser = incomingWins ? existing : d;
+      byPath.set(key, {
+        ...winner,
+        pinned: winner.pinned || loser.pinned,
+        tags: winner.tags?.length ? winner.tags : loser.tags || [],
+        filePath: winner.filePath || loser.filePath,
+      });
+      removedIds.push(loser.id);
+    }
+  }
+
+  // Index canonical `本地文件` titles that already have a bound `filePath`
+  const localTitleToPathKey = new Map<string, string>();
+  for (const [pathKey, doc] of byPath.entries()) {
+    const tKey = normalizedDocTitleKey(doc.title);
+    if (tKey && !localTitleToPathKey.has(tKey)) {
+      localTitleToPathKey.set(tKey, pathKey);
+    }
+  }
+
+  const keptNoPath: MarkdownDoc[] = [];
+  for (const d of noPathDocs) {
+    if (d.folder === '本地文件') {
+      const tKey = normalizedDocTitleKey(d.title);
+      const matchingPathKey = tKey ? localTitleToPathKey.get(tKey) : undefined;
+      if (matchingPathKey) {
+        const canonical = byPath.get(matchingPathKey)!;
+        const merged: MarkdownDoc =
+          d.updatedAt > canonical.updatedAt
+            ? {
+                ...d,
+                id: canonical.id,
+                filePath: canonical.filePath,
+                pinned: canonical.pinned || d.pinned,
+                tags: d.tags?.length ? d.tags : canonical.tags || [],
+              }
+            : {
+                ...canonical,
+                pinned: canonical.pinned || d.pinned,
+              };
+        byPath.set(matchingPathKey, merged);
+        removedIds.push(d.id);
+        continue;
+      }
+    }
+    keptNoPath.push(d);
+  }
+
+  const result = [...byPath.values(), ...keptNoPath].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  return { docs: result, removedIds };
+}
+
+/**
+ * Upsert one or more locally opened Markdown files into the workspace doc list,
+ * guaranteeing a single unique entry per disk file and collapsing any legacy duplicates.
+ */
+export function upsertLocalMarkdownFiles(
+  existingDocs: MarkdownDoc[],
+  payloads: OpenedLocalMarkdownFile[],
+  nowBase: number = Date.now()
+): {
+  docs: MarkdownDoc[];
+  activeDocId: string;
+  lastTitle: string;
+  removedDuplicateIds: string[];
+  touchedDocs: MarkdownDoc[];
+} {
+  let workingDocs = [...existingDocs];
+  let lastOpenedId = '';
+  let lastTitle = '未命名文档';
+  const removedDuplicateIds: string[] = [];
+  const touchedDocs: MarkdownDoc[] = [];
+
+  payloads.forEach((payload, index) => {
+    const now = nowBase + index;
+    const title = (payload.name || '未命名文档').trim() || '未命名文档';
+    const incomingPathKey = normalizeLocalFilePath(payload.filePath);
+    const incomingTitleKey = normalizedDocTitleKey(title);
+
+    const exactMatches = incomingPathKey
+      ? workingDocs.filter((d) => normalizeLocalFilePath(d.filePath) === incomingPathKey)
+      : [];
+
+    // Also locate any orphaned cloud-synced copies in `本地文件` that lost `filePath`
+    const orphanTitleMatches = incomingTitleKey
+      ? workingDocs.filter(
+          (d) =>
+            !normalizeLocalFilePath(d.filePath) &&
+            d.folder === '本地文件' &&
+            normalizedDocTitleKey(d.title) === incomingTitleKey
+        )
+      : [];
+
+    const allMatches = [...exactMatches, ...orphanTitleMatches];
+
+    if (allMatches.length > 0) {
+      // Prefer an entry that already has `filePath`, then the most recently updated
+      const sortedMatches = [...allMatches].sort((a, b) => {
+        const aHasPath = normalizeLocalFilePath(a.filePath) ? 1 : 0;
+        const bHasPath = normalizeLocalFilePath(b.filePath) ? 1 : 0;
+        if (aHasPath !== bHasPath) return bHasPath - aHasPath;
+        return b.updatedAt - a.updatedAt;
+      });
+      const primary = sortedMatches[0];
+      const duplicateIds = new Set(sortedMatches.slice(1).map((d) => d.id));
+      duplicateIds.forEach((id) => removedDuplicateIds.push(id));
+
+      const anyPinned = sortedMatches.some((d) => d.pinned);
+      const updated: MarkdownDoc = {
+        ...primary,
+        title,
+        content: payload.content,
+        filePath: payload.filePath,
+        folder: primary.folder || '本地文件',
+        pinned: anyPinned,
+        updatedAt: now,
+      };
+
+      workingDocs = [
+        updated,
+        ...workingDocs.filter((d) => d.id !== primary.id && !duplicateIds.has(d.id)),
+      ];
+      lastOpenedId = updated.id;
+      touchedDocs.push(updated);
+    } else {
+      const created: MarkdownDoc = {
+        id: `doc-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        folder: '本地文件',
+        pinned: false,
+        tags: [],
+        createdAt: now,
+        updatedAt: now,
+        content: payload.content,
+        filePath: payload.filePath,
+      };
+      workingDocs = [created, ...workingDocs];
+      lastOpenedId = created.id;
+      touchedDocs.push(created);
+    }
+    lastTitle = title;
+  });
+
+  workingDocs.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+
+  return {
+    docs: workingDocs,
+    activeDocId: lastOpenedId,
+    lastTitle,
+    removedDuplicateIds,
+    touchedDocs,
+  };
+}
+
+/**
+ * Merge fast-boot localStorage docs with IndexedDB hydrated docs, keeping whichever copy is newer per ID,
+ * preserving local `filePath` bindings, and deduplicating duplicate local-file entries.
  */
 export function mergeHydratedDocs(
   currentDocs: MarkdownDoc[],
@@ -174,14 +386,15 @@ export function mergeHydratedDocs(
   for (const d of idbDocs) {
     if (deletedIds?.has(d.id)) continue;
     const existing = map.get(d.id);
-    if (!existing || d.updatedAt > existing.updatedAt) {
+    if (!existing) {
       map.set(d.id, d);
+    } else if (d.updatedAt > existing.updatedAt) {
+      map.set(d.id, { ...d, filePath: d.filePath || existing.filePath });
+    } else if (!existing.filePath && d.filePath) {
+      map.set(d.id, { ...existing, filePath: d.filePath });
     }
   }
-  const merged = Array.from(map.values()).sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return b.updatedAt - a.updatedAt;
-  });
+  const { docs: merged } = dedupeLocalDocs(Array.from(map.values()));
   return merged.length > 0 ? merged : currentDocs;
 }
 

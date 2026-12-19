@@ -56,6 +56,7 @@ import {
   PLUGINS_CUSTOM_KEY,
   PLUGINS_ENABLED_KEY,
   PREFS_STORAGE_KEY,
+  dedupeLocalDocs,
   loadCustomManifests,
   loadDocsFromIndexedDb,
   loadEnabledPluginIds,
@@ -63,6 +64,7 @@ import {
   loadLocalPrefs,
   mergeHydratedDocs,
   saveDocsToIndexedDb,
+  upsertLocalMarkdownFiles,
 } from './services/localDocStore';
 import { auth, googleProvider } from './services/firebase';
 import {
@@ -116,10 +118,6 @@ const SettingsModal = lazy(() =>
 
 type MobileView = 'docs' | 'editor' | 'settings';
 
-function normalizeLocalPath(fp?: string): string {
-  return (fp || '').trim().replace(/\\/g, '/').toLowerCase();
-}
-
 function generateDocId(): string {
   try {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -140,7 +138,7 @@ export default function App() {
 
   const initialDocsRef = useRef<MarkdownDoc[] | null>(null);
   if (initialDocsRef.current === null) {
-    initialDocsRef.current = loadLocalDocs();
+    initialDocsRef.current = dedupeLocalDocs(loadLocalDocs()).docs;
   }
   const [docs, setDocs] = useState<MarkdownDoc[]>(() => initialDocsRef.current as MarkdownDoc[]);
   const [activeDocId, setActiveDocId] = useState<string>(() => {
@@ -215,6 +213,7 @@ export default function App() {
   const deletedDocIdsRef = useRef<Set<string>>(new Set());
   const prefSaveTimerRef = useRef<number | null>(null);
   const pendingFilesConsumedRef = useRef<boolean>(false);
+  const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
 
   const activeDoc = useMemo(
     () => docs.find((d) => d.id === activeDocId) || docs[0],
@@ -285,10 +284,13 @@ export default function App() {
   // Hydrate large offline documents (e.g. docs with many Base64 images) from IndexedDB on boot
   useEffect(() => {
     let cancelled = false;
-    void loadDocsFromIndexedDb().then((idbDocs) => {
+    const hydrationPromise = loadDocsFromIndexedDb().then((idbDocs) => {
       if (cancelled || !idbDocs || idbDocs.length === 0) return;
-      setDocs((prev) => mergeHydratedDocs(prev, idbDocs, deletedDocIdsRef.current));
+      const merged = mergeHydratedDocs(docsRef.current, idbDocs, deletedDocIdsRef.current);
+      docsRef.current = merged;
+      setDocs(merged);
     });
+    idbHydrationPromiseRef.current = hydrationPromise;
     return () => {
       cancelled = true;
     };
@@ -451,14 +453,15 @@ export default function App() {
               if (deletedDocIdsRef.current.has(remoteDoc.id)) continue;
               const existing = map.get(remoteDoc.id);
               if (!existing || remoteDoc.updatedAt >= existing.updatedAt) {
-                map.set(remoteDoc.id, remoteDoc);
-                lastSavedCloudHashRef.current[remoteDoc.id] = docCloudHash(remoteDoc);
+                const mergedDoc: MarkdownDoc = {
+                  ...remoteDoc,
+                  filePath: remoteDoc.filePath ?? existing?.filePath,
+                };
+                map.set(remoteDoc.id, mergedDoc);
+                lastSavedCloudHashRef.current[remoteDoc.id] = docCloudHash(mergedDoc);
               }
             }
-            const nextList = Array.from(map.values()).sort((a, b) => {
-              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-              return b.updatedAt - a.updatedAt;
-            });
+            const { docs: nextList } = dedupeLocalDocs(Array.from(map.values()));
             return nextList.length > 0 ? nextList : prevLocal;
           });
         }
@@ -658,13 +661,13 @@ export default function App() {
               if (deletedDocIdsRef.current.has(d.id)) return;
               const existing = merged.get(d.id);
               if (!existing || d.updatedAt >= existing.updatedAt) {
-                merged.set(d.id, d);
+                merged.set(d.id, {
+                  ...d,
+                  filePath: d.filePath ?? existing?.filePath,
+                });
               }
             });
-            const nextList = Array.from(merged.values()).sort((a, b) => {
-              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-              return b.updatedAt - a.updatedAt;
-            });
+            const { docs: nextList } = dedupeLocalDocs(Array.from(merged.values()));
             return nextList.length > 0 ? nextList : prevLocal;
           });
         }
@@ -986,50 +989,29 @@ export default function App() {
       const valid = payloads.filter((p) => p && typeof p.content === 'string');
       if (valid.length === 0) return;
 
-      const baseNow = Date.now();
-      let workingDocs = [...docsRef.current];
-      let lastOpenedId = '';
-      let lastTitle = '未命名文档';
+      const {
+        docs: workingDocs,
+        activeDocId: lastOpenedId,
+        lastTitle,
+        removedDuplicateIds,
+        touchedDocs,
+      } = upsertLocalMarkdownFiles(docsRef.current, valid, Date.now());
 
-      valid.forEach((payload, index) => {
-        const now = baseNow + index;
-        const title = payload.name || '未命名文档';
-        const normalizedIncoming = normalizeLocalPath(payload.filePath);
-        const existingIndex = normalizedIncoming
-          ? workingDocs.findIndex((d) => normalizeLocalPath(d.filePath) === normalizedIncoming)
-          : -1;
-
-        if (existingIndex >= 0) {
-          const existing = workingDocs[existingIndex];
-          const updated: MarkdownDoc = {
-            ...existing,
-            title,
-            content: payload.content,
-            filePath: payload.filePath,
-            updatedAt: now,
-          };
-          workingDocs = [
-            updated,
-            ...workingDocs.filter((d) => d.id !== existing.id),
-          ];
-          lastOpenedId = updated.id;
-        } else {
-          const created: MarkdownDoc = {
-            id: `doc-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-            title,
-            folder: '本地文件',
-            pinned: false,
-            tags: [],
-            createdAt: now,
-            updatedAt: now,
-            content: payload.content,
-            filePath: payload.filePath,
-          };
-          workingDocs = [created, ...workingDocs];
-          lastOpenedId = created.id;
+      if (removedDuplicateIds.length > 0) {
+        removedDuplicateIds.forEach((dupId) => {
+          deletedDocIdsRef.current.add(dupId);
+          delete lastSavedCloudHashRef.current[dupId];
+          if (selfHostedConnected && selfHostedClientRef.current?.isConnected && isOnline) {
+            delete selfHostedMetaRef.current.docRevs[dupId];
+            void selfHostedClientRef.current.deleteDoc(dupId).catch(() => undefined);
+          } else if (uid && isOnline) {
+            void deleteDocumentFromCloud(uid, dupId).catch(() => undefined);
+          }
+        });
+        if (selfHostedConnected) {
+          saveSelfHostedSyncMeta(selfHostedMetaRef.current);
         }
-        lastTitle = title;
-      });
+      }
 
       docsRef.current = workingDocs;
       if (lastOpenedId) {
@@ -1045,13 +1027,15 @@ export default function App() {
         } catch {
           // Storage quota fallback
         }
+        void saveDocsToIndexedDb(workingDocs);
       }
+      touchedDocs.forEach((d) => scheduleDocCloudSave(d));
       setMobileView('editor');
       showToast(
         valid.length > 1 ? `已打开 ${valid.length} 个本地文件` : `已打开「${lastTitle}」`
       );
     },
-    [showToast]
+    [selfHostedConnected, uid, isOnline, scheduleDocCloudSave, showToast]
   );
 
   const openLocalMarkdownPayload = useCallback(
@@ -1068,7 +1052,10 @@ export default function App() {
 
     if (!pendingFilesConsumedRef.current) {
       pendingFilesConsumedRef.current = true;
-      void desktop.consumePendingFiles?.().then((files) => {
+      void Promise.all([
+        desktop.consumePendingFiles?.() ?? Promise.resolve([]),
+        idbHydrationPromiseRef.current ?? Promise.resolve(),
+      ]).then(([files]) => {
         if (Array.isArray(files) && files.length > 0) {
           openLocalMarkdownFiles(files);
         }

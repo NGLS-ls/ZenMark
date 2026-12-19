@@ -74,6 +74,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   }>({ open: false, x: 0, y: 0, items: [] });
 
   const statsCacheRef = useRef<Map<string, { content: string; stats: DocStats }>>(new Map());
+  const docListRef = useRef<HTMLDivElement | null>(null);
 
   const docStatsMap = useMemo(() => {
     const prevCache = statsCacheRef.current;
@@ -284,6 +285,27 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   }, [docs, queryText, effectiveFolder]);
 
   useEffect(() => {
+    if (!activeDocId || tab !== 'docs') return;
+    const activeDoc = docs.find((d) => d.id === activeDocId);
+    if (
+      activeDoc &&
+      selectedFolder !== '全部' &&
+      (activeDoc.folder || '默认目录') !== selectedFolder
+    ) {
+      setSelectedFolder('全部');
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const container = docListRef.current;
+      if (!container) return;
+      const itemEl = Array.from(container.querySelectorAll<HTMLElement>('[data-doc-id]')).find(
+        (el) => el.getAttribute('data-doc-id') === activeDocId
+      );
+      itemEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeDocId, docs, tab, selectedFolder]);
+
+  useEffect(() => {
     if (!deleteConfirmDoc) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -420,6 +442,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
           {/* Document list */}
           <div
+            ref={docListRef}
             data-testid="sidebar-doc-list"
             onContextMenu={openSidebarEmptyContextMenu}
             className="flex-1 overflow-y-auto px-2 pb-4 space-y-0.5"
