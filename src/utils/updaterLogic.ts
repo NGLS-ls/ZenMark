@@ -1,6 +1,172 @@
-import type { UpdaterPlatform } from '../types/updater';
+import type { UpdateCheckResult, UpdaterPlatform, UpdaterProvider } from '../types/updater';
 
+export const DEFAULT_UPDATE_PROVIDER: UpdaterProvider = 'relayhub';
+export const DEFAULT_RELAYHUB_BASE_URL = 'https://sz.nglsls.site/ae/dashbord';
+export const DEFAULT_RELAYHUB_APP_SLUG = 'zenmark';
+export const DEFAULT_RELAYHUB_CHANNEL = 'stable';
+export const DEFAULT_RELAYHUB_ALLOWED_HOST = 'sz.nglsls.site';
 export const DEFAULT_GITHUB_REPO = 'NGLS-ls/ZenMark';
+
+export interface RelayHubAssetLite {
+  filename?: string;
+  size_bytes?: number;
+  sha256?: string;
+  platform?: string;
+  arch?: string;
+  install_mode?: string;
+  download_url?: string;
+}
+
+export interface RelayHubUpdateResponseLite {
+  status?: string;
+  has_update?: boolean;
+  latest_version?: string;
+  tag_name?: string;
+  title?: string;
+  release_notes?: string;
+  published_at?: string;
+  sha256sums_url?: string;
+  matched_asset?: RelayHubAssetLite | null;
+  assets?: RelayHubAssetLite[];
+  error?: string;
+}
+
+export function isAllowedRelayHubUrl(
+  rawUrl: string,
+  allowedHost: string = DEFAULT_RELAYHUB_ALLOWED_HOST
+): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return parsed.hostname.toLowerCase() === allowedHost.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function selectRelayHubAsset<T extends RelayHubAssetLite>(
+  data: { matched_asset?: T | null; assets?: T[] } | null | undefined,
+  platform: UpdaterPlatform = 'windows'
+): T | null {
+  if (data?.matched_asset?.filename && data.matched_asset.download_url) {
+    return data.matched_asset;
+  }
+  const list = Array.isArray(data?.assets) ? data!.assets! : [];
+  const lower = (a: T) => String(a?.filename || '').toLowerCase();
+  if (platform === 'android') {
+    return list.find((a) => lower(a).endsWith('.apk') && !lower(a).includes('unsigned')) || null;
+  }
+  const exes = list.filter((a) => lower(a).endsWith('.exe'));
+  return (
+    exes.find((a) => lower(a).includes('setup') || lower(a).includes('installer')) ||
+    exes.find((a) => lower(a).includes('portable')) ||
+    exes[0] ||
+    null
+  );
+}
+
+export function parseRelayHubUpdateResponse(
+  data: RelayHubUpdateResponseLite,
+  meta: {
+    currentVersion: string;
+    platform: UpdaterPlatform;
+    baseUrl?: string;
+    repo?: string;
+    hasToken?: boolean;
+  }
+): UpdateCheckResult {
+  const portalUrl = (meta.baseUrl || DEFAULT_RELAYHUB_BASE_URL).replace(/\/+$/, '');
+  const serverStatus = String(data?.status || 'error').trim().toLowerCase();
+  const base: UpdateCheckResult = {
+    current_version: meta.currentVersion,
+    latest_version: null,
+    tag_name: null,
+    has_update: false,
+    auth_required: false,
+    provider: 'relayhub',
+    has_token: Boolean(meta.hasToken),
+    repo: meta.repo || DEFAULT_GITHUB_REPO,
+    platform: meta.platform,
+    can_self_update: false,
+    release_title: null,
+    release_notes: null,
+    release_url: portalUrl,
+    published_at: null,
+    asset_name: null,
+    asset_size: null,
+    download_url: null,
+    checksum_url: null,
+    expected_sha256: null,
+    detail: '',
+  };
+
+  if (serverStatus === 'auth_required') {
+    return {
+      ...base,
+      status: 'auth_required',
+      auth_required: true,
+      detail: data?.error || '更新源需要鉴权访问（401/403）。',
+    };
+  }
+  if (serverStatus === 'no_release') {
+    return {
+      ...base,
+      status: 'no_release',
+      detail: '当前频道暂无已发布的正式版本。',
+    };
+  }
+  if (serverStatus === 'error') {
+    return {
+      ...base,
+      status: 'error',
+      detail: data?.error || '检查更新失败。',
+    };
+  }
+
+  const latestVersion = String(data?.latest_version || '').trim().replace(/^[vV]/, '');
+  const tagName = String(data?.tag_name || (latestVersion ? `v${latestVersion}` : '')).trim();
+  const hasUpdate =
+    Boolean(latestVersion) &&
+    serverStatus !== 'up_to_date' &&
+    isNewerVersion(meta.currentVersion, latestVersion);
+
+  if (!hasUpdate) {
+    return {
+      ...base,
+      status: latestVersion ? 'up_to_date' : 'error',
+      latest_version: latestVersion || null,
+      tag_name: tagName || null,
+      published_at: data?.published_at || null,
+      detail: latestVersion
+        ? `当前 v${meta.currentVersion} 已是最新版本。`
+        : '更新服务未返回有效版本号。',
+    };
+  }
+
+  const asset = selectRelayHubAsset(data, meta.platform);
+  const sha = String(asset?.sha256 || '').trim().toLowerCase();
+  return {
+    ...base,
+    status: 'update_available',
+    has_update: true,
+    latest_version: latestVersion,
+    tag_name: tagName || `v${latestVersion}`,
+    release_title: data?.title || `v${latestVersion}`,
+    release_notes: data?.release_notes || null,
+    published_at: data?.published_at || null,
+    asset_name: asset?.filename || null,
+    asset_size: typeof asset?.size_bytes === 'number' ? asset.size_bytes : null,
+    download_url: asset?.download_url || null,
+    checksum_url: data?.sha256sums_url || null,
+    expected_sha256: /^[a-f0-9]{64}$/.test(sha) ? sha : null,
+    detail: asset
+      ? meta.platform === 'android'
+        ? `发现新版本 v${latestVersion}，可立即下载新版 APK 安装覆盖升级。`
+        : `发现新版本 v${latestVersion}，可立即下载新版安装包。`
+      : `发现新版本 v${latestVersion}，暂未匹配到对应平台安装包。`,
+  };
+}
 
 export interface ParsedSemver {
   major: number;
@@ -192,7 +358,10 @@ export function parseSha256ForAsset(content: string, assetName: string): string 
 export function isAllowedExternalUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com';
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === DEFAULT_RELAYHUB_ALLOWED_HOST || host === 'github.com';
   } catch {
     return false;
   }

@@ -36,6 +36,10 @@ function formatPublishDate(iso: string | null | undefined): string {
   });
 }
 
+// GitHub updater backend is preserved in electron/updater.cjs and src/services/updaterService.ts;
+// hide legacy GitHub configuration UI in the frontend while defaulting to RelayHub.
+const SHOW_GITHUB_UPDATER_UI = false;
+
 export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
   updater,
   compact = false,
@@ -79,6 +83,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
   const canSelfUpdate = Boolean(updateInfo?.can_self_update ?? settings?.can_self_update);
   const canDownload = hasUpdate && Boolean(updateInfo?.download_url);
   const platform = updateInfo?.platform ?? settings?.platform ?? 'web';
+  const isRelayHub = (updateInfo?.provider ?? settings?.provider ?? 'relayhub') !== 'github';
 
   const handleSaveConfig = async () => {
     setSavingSettings(true);
@@ -138,7 +143,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
             </span>
           </div>
           <p className="text-xs truncate" style={{ color: 'var(--md-muted)' }}>
-            更新源：GitHub Releases（{repo}）
+            更新源：{isRelayHub ? 'RelayHub' : `GitHub Releases（${repo}）`}
           </p>
         </div>
 
@@ -190,10 +195,10 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
         <div className="flex items-center justify-between gap-2 font-medium">
           <span style={{ color: hasUpdate ? 'var(--md-accent)' : 'var(--md-text)' }}>
             {checking
-              ? '正在连接 GitHub Releases 检查最新版本...'
+              ? '正在连接 RelayHub 检查最新版本...'
               : hasUpdate && latestVersion
                 ? `发现新版本：v${currentVersion} → v${latestVersion}`
-                : updateInfo?.detail || '点击「检查更新」获取 GitHub Releases 最新版本信息。'}
+                : updateInfo?.detail || '点击「检查更新」获取最新版本信息。'}
           </span>
           {!checking &&
             !hasUpdate &&
@@ -232,7 +237,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
                   {formatPublishDate(updateInfo.published_at)}
                 </span>
               )}
-              {updateInfo.release_url && (
+              {updateInfo.release_url && (isRelayHub || SHOW_GITHUB_UPDATER_UI) && (
                 <button
                   type="button"
                   onClick={() => void openReleaseUrl(updateInfo.release_url!)}
@@ -240,7 +245,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
                   style={{ color: 'var(--md-accent)' }}
                 >
                   <ExternalLink className="w-3 h-3" />
-                  <span>Release 页</span>
+                  <span>{isRelayHub ? '下载页' : 'Release 页'}</span>
                 </button>
               )}
             </div>
@@ -276,7 +281,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
                       : 'PE 文件头校验 · 自动安装升级'
                     : updateInfo.checksum_url
                       ? '官方 Release · 附带 SHA256 校验'
-                      : '官方 GitHub Release 分发'}
+                      : '官方安全分发'}
                 </span>
               </span>
             </div>
@@ -342,7 +347,8 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
         </div>
       )}
 
-      {/* Collapsible Repo & Private Token Config */}
+      {/* Collapsible Repo & Private Token Config (GitHub backend preserved, hidden in frontend) */}
+      {SHOW_GITHUB_UPDATER_UI && (
       <div
         className="rounded-xl overflow-hidden"
         style={{
@@ -441,6 +447,7 @@ export const UpdateCheckSection: React.FC<UpdateCheckSectionProps> = ({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

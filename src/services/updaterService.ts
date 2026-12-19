@@ -7,12 +7,19 @@ import type {
 } from '../types/updater';
 import {
   DEFAULT_GITHUB_REPO,
+  DEFAULT_RELAYHUB_APP_SLUG,
+  DEFAULT_RELAYHUB_BASE_URL,
+  DEFAULT_RELAYHUB_CHANNEL,
+  DEFAULT_UPDATE_PROVIDER,
   detectClientPlatform,
   formatErrorChain,
   isAllowedExternalUrl,
+  isAllowedRelayHubUrl,
   isNewerVersion,
+  parseRelayHubUpdateResponse,
   selectReleaseAssets,
   validateRepoSlug,
+  type RelayHubUpdateResponseLite,
 } from '../utils/updaterLogic';
 
 function isAllowedGithubApiAssetUrl(rawUrl: string): boolean {
@@ -31,6 +38,7 @@ function isAllowedGithubApiAssetUrl(rawUrl: string): boolean {
 declare const __APP_VERSION__: string | undefined;
 declare const __DEFAULT_GITHUB_REPO__: string | undefined;
 
+const WEB_PROVIDER_KEY = 'mojian_updater_provider_v1';
 const WEB_REPO_KEY = 'mojian_updater_repo_v1';
 const WEB_TOKEN_KEY = 'mojian_updater_token_v1';
 
@@ -78,9 +86,18 @@ function getElectronUpdater() {
   return null;
 }
 
-function readWebUpdaterConfig(): { repo: string; token: string } {
+function readWebUpdaterConfig(): { provider: 'relayhub' | 'github'; repo: string; token: string } {
+  let provider: 'relayhub' | 'github' = DEFAULT_UPDATE_PROVIDER;
   let repo = getDefaultRepo();
   let token = '';
+  try {
+    const savedProvider = localStorage.getItem(WEB_PROVIDER_KEY);
+    if (savedProvider === 'github') {
+      provider = 'github';
+    }
+  } catch {
+    provider = DEFAULT_UPDATE_PROVIDER;
+  }
   try {
     const savedRepo = localStorage.getItem(WEB_REPO_KEY);
     if (savedRepo) {
@@ -94,7 +111,7 @@ function readWebUpdaterConfig(): { repo: string; token: string } {
   } catch {
     token = '';
   }
-  return { repo, token };
+  return { provider, repo, token };
 }
 
 async function fetchWithRetry(url: string, init: RequestInit, label: string): Promise<Response> {
@@ -123,9 +140,13 @@ export async function getUpdaterSettings(): Promise<UpdaterSettingsView> {
   if (desktop) {
     return desktop.getSettings();
   }
-  const { repo, token } = readWebUpdaterConfig();
+  const { provider, repo, token } = readWebUpdaterConfig();
   return {
     current_version: getBuildVersion(),
+    provider,
+    relayhub_base_url: DEFAULT_RELAYHUB_BASE_URL,
+    relayhub_app_slug: DEFAULT_RELAYHUB_APP_SLUG,
+    relayhub_channel: DEFAULT_RELAYHUB_CHANNEL,
     repo,
     has_token: Boolean(token),
     platform: detectClientPlatform(),
@@ -142,6 +163,9 @@ export async function saveUpdaterSettings(
   }
   const repo = validateRepoSlug(payload.repo || getDefaultRepo());
   try {
+    if (payload.provider) {
+      localStorage.setItem(WEB_PROVIDER_KEY, payload.provider === 'github' ? 'github' : 'relayhub');
+    }
     localStorage.setItem(WEB_REPO_KEY, repo);
     if (payload.clear_token) {
       localStorage.removeItem(WEB_TOKEN_KEY);
@@ -163,7 +187,55 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
     return desktop.checkUpdate();
   }
 
-  const { repo, token } = readWebUpdaterConfig();
+  const { provider, repo, token } = readWebUpdaterConfig();
+  if (provider === 'github') {
+    return checkAppUpdateGithub(repo, token);
+  }
+  return checkAppUpdateRelayHub(repo, token);
+}
+
+async function checkAppUpdateRelayHub(repo: string, token: string): Promise<UpdateCheckResult> {
+  const currentVersion = getBuildVersion();
+  const platform = detectClientPlatform();
+  const queryPlatform = platform === 'android' ? 'android' : 'windows';
+  const installMode = platform === 'android' ? 'apk' : 'installer';
+  const baseUrl = DEFAULT_RELAYHUB_BASE_URL.replace(/\/+$/, '');
+  const endpoint =
+    `${baseUrl}/api/v1/updates/${encodeURIComponent(DEFAULT_RELAYHUB_APP_SLUG)}/latest` +
+    `?current_version=${encodeURIComponent(currentVersion)}&channel=${encodeURIComponent(DEFAULT_RELAYHUB_CHANNEL)}` +
+    `&platform=${queryPlatform}&install_mode=${installMode}`;
+
+  if (!isAllowedRelayHubUrl(endpoint)) {
+    throw new Error('安全策略拦截：RelayHub 更新地址不在受信任域名白名单内。');
+  }
+
+  const resp = await fetchWithRetry(
+    endpoint,
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    '查询 RelayHub 更新失败'
+  );
+
+  if (resp.status === 401 || resp.status === 403) {
+    return parseRelayHubUpdateResponse(
+      { status: 'auth_required', error: `更新源需要鉴权访问（HTTP ${resp.status}）。` },
+      { currentVersion, platform, baseUrl, repo, hasToken: Boolean(token) }
+    );
+  }
+  if (resp.status === 404) {
+    return parseRelayHubUpdateResponse(
+      { status: 'no_release' },
+      { currentVersion, platform, baseUrl, repo, hasToken: Boolean(token) }
+    );
+  }
+  if (!resp.ok) {
+    throw new Error(`RelayHub 更新服务返回异常状态（HTTP ${resp.status}）。`);
+  }
+  const data = (await resp.json()) as RelayHubUpdateResponseLite;
+  return parseRelayHubUpdateResponse(data, { currentVersion, platform, baseUrl, repo, hasToken: Boolean(token) });
+}
+
+// Preserved GitHub Releases backend check (hidden from frontend UI by default).
+async function checkAppUpdateGithub(repo: string, token: string): Promise<UpdateCheckResult> {
   const hasToken = Boolean(token);
   const currentVersion = getBuildVersion();
   const platform = detectClientPlatform();
@@ -373,7 +445,7 @@ export async function downloadAndApplyUpdate(
   }
 
   if (!fallbackDownloadUrl || !isAllowedExternalUrl(fallbackDownloadUrl)) {
-    throw new Error('仅允许从 https://github.com/ 下载官方 Release 安装包。');
+    throw new Error('安全策略拦截：仅允许从受信任的 RelayHub 或 GitHub HTTPS 地址下载安装包。');
   }
   window.open(fallbackDownloadUrl, '_blank', 'noopener,noreferrer');
   return {
@@ -384,7 +456,7 @@ export async function downloadAndApplyUpdate(
 
 export async function openExternalReleaseUrl(url: string): Promise<boolean> {
   if (!isAllowedExternalUrl(url)) {
-    throw new Error('安全策略拦截：仅允许打开 https://github.com/ 链接。');
+    throw new Error('安全策略拦截：仅允许打开受信任的 RelayHub 或 GitHub HTTPS 链接。');
   }
   const desktop = getElectronUpdater();
   if (desktop) {

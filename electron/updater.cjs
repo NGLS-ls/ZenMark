@@ -4,14 +4,23 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { app, net, shell, safeStorage } = require('electron');
 const {
+  DEFAULT_UPDATE_PROVIDER,
+  DEFAULT_RELAYHUB_BASE_URL,
+  DEFAULT_RELAYHUB_APP_SLUG,
+  DEFAULT_RELAYHUB_CHANNEL,
   DEFAULT_GITHUB_REPO,
   MIN_INSTALLER_BYTES,
   MAX_INSTALLER_BYTES,
+  normalizeUpdateProvider,
+  validateRelayHubSlug,
+  normalizeRelayHubChannel,
   validateRepoSlug,
   isNewerVersion,
   selectReleaseAssets,
+  parseRelayHubUpdateResponse,
   parseSha256ForAsset,
   verifyPeMagicHeader,
+  isAllowedRelayHubUrl,
   isAllowedExternalUrl,
   isAllowedGithubDownloadUrl,
   formatErrorChain,
@@ -82,11 +91,37 @@ function isDevProtectedEnvironment(portableExeFile) {
 
 function readRawSettings() {
   const { settingsPath } = getPortablePaths();
+  const envProvider = process.env.ZENMARK_UPDATE_PROVIDER
+    ? normalizeUpdateProvider(process.env.ZENMARK_UPDATE_PROVIDER)
+    : null;
+  const defaults = {
+    provider: envProvider || DEFAULT_UPDATE_PROVIDER,
+    relayhub_base_url: DEFAULT_RELAYHUB_BASE_URL,
+    relayhub_app_slug: DEFAULT_RELAYHUB_APP_SLUG,
+    relayhub_channel: DEFAULT_RELAYHUB_CHANNEL,
+    repo: DEFAULT_GITHUB_REPO,
+    github_token: '',
+  };
   try {
     if (!fs.existsSync(settingsPath)) {
-      return { repo: DEFAULT_GITHUB_REPO, github_token: '' };
+      return defaults;
     }
     const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    const provider = envProvider || normalizeUpdateProvider(parsed?.provider);
+    const relayhub_base_url =
+      parsed && typeof parsed.relayhub_base_url === 'string' && isAllowedRelayHubUrl(parsed.relayhub_base_url)
+        ? parsed.relayhub_base_url.trim().replace(/\/+$/, '')
+        : DEFAULT_RELAYHUB_BASE_URL;
+    let relayhub_app_slug = DEFAULT_RELAYHUB_APP_SLUG;
+    if (parsed && typeof parsed.relayhub_app_slug === 'string' && parsed.relayhub_app_slug.trim()) {
+      try {
+        relayhub_app_slug = validateRelayHubSlug(parsed.relayhub_app_slug);
+      } catch {
+        relayhub_app_slug = DEFAULT_RELAYHUB_APP_SLUG;
+      }
+    }
+    const relayhub_channel = normalizeRelayHubChannel(parsed?.relayhub_channel);
+
     let repo = DEFAULT_GITHUB_REPO;
     if (parsed && typeof parsed.repo === 'string' && parsed.repo.trim()) {
       try {
@@ -112,16 +147,22 @@ function readRawSettings() {
     } else if (parsed && typeof parsed.github_token === 'string') {
       github_token = parsed.github_token.trim();
     }
-    return { repo, github_token };
+    return { provider, relayhub_base_url, relayhub_app_slug, relayhub_channel, repo, github_token };
   } catch {
-    return { repo: DEFAULT_GITHUB_REPO, github_token: '' };
+    return defaults;
   }
 }
 
 function writeRawSettings(nextSettings) {
   const { dataDir, settingsPath } = getPortablePaths();
   fs.mkdirSync(dataDir, { recursive: true });
-  const toPersist = { repo: nextSettings.repo };
+  const toPersist = {
+    provider: normalizeUpdateProvider(nextSettings.provider),
+    relayhub_base_url: nextSettings.relayhub_base_url || DEFAULT_RELAYHUB_BASE_URL,
+    relayhub_app_slug: nextSettings.relayhub_app_slug || DEFAULT_RELAYHUB_APP_SLUG,
+    relayhub_channel: normalizeRelayHubChannel(nextSettings.relayhub_channel),
+    repo: nextSettings.repo,
+  };
   const token = typeof nextSettings.github_token === 'string' ? nextSettings.github_token.trim() : '';
   if (token) {
     if (safeStorage?.isEncryptionAvailable?.()) {
@@ -146,6 +187,26 @@ function getUpdaterSettings() {
 
 function saveUpdaterSettings(payload) {
   const current = readRawSettings();
+  const provider = payload?.provider
+    ? normalizeUpdateProvider(payload.provider)
+    : current.provider;
+  const relayhub_base_url =
+    typeof payload?.relayhub_base_url === 'string' && payload.relayhub_base_url.trim()
+      ? (() => {
+          const clean = payload.relayhub_base_url.trim().replace(/\/+$/, '');
+          if (!isAllowedRelayHubUrl(clean)) {
+            throw new Error('RelayHub 地址必须为受信任域名下的 HTTPS URL。');
+          }
+          return clean;
+        })()
+      : current.relayhub_base_url;
+  const relayhub_app_slug =
+    typeof payload?.relayhub_app_slug === 'string' && payload.relayhub_app_slug.trim()
+      ? validateRelayHubSlug(payload.relayhub_app_slug)
+      : current.relayhub_app_slug;
+  const relayhub_channel = payload?.relayhub_channel
+    ? normalizeRelayHubChannel(payload.relayhub_channel)
+    : current.relayhub_channel;
   const repo = validateRepoSlug(payload?.repo || current.repo || DEFAULT_GITHUB_REPO);
   let github_token = current.github_token;
 
@@ -155,7 +216,7 @@ function saveUpdaterSettings(payload) {
     github_token = payload.github_token.trim();
   }
 
-  writeRawSettings({ repo, github_token });
+  writeRawSettings({ provider, relayhub_base_url, relayhub_app_slug, relayhub_channel, repo, github_token });
   return getUpdaterSettings();
 }
 
@@ -220,8 +281,89 @@ async function fetchLatestRelease(repo, token) {
   return { status: resp.status, release: null, headers: resp.headers };
 }
 
+async function checkAppUpdateRelayHub(raw) {
+  const currentVersion = getCurrentVersion();
+  const currentPlatform = getCurrentPlatform();
+  const { portableExeFile } = getPortablePaths();
+  const baseUrl = String(raw.relayhub_base_url || DEFAULT_RELAYHUB_BASE_URL).trim().replace(/\/+$/, '');
+  const slug = raw.relayhub_app_slug || DEFAULT_RELAYHUB_APP_SLUG;
+  const channel = raw.relayhub_channel || DEFAULT_RELAYHUB_CHANNEL;
+  const installMode = portableExeFile ? 'portable' : 'installer';
+  const endpoint =
+    `${baseUrl}/api/v1/updates/${encodeURIComponent(slug)}/latest` +
+    `?current_version=${encodeURIComponent(currentVersion)}&channel=${encodeURIComponent(channel)}` +
+    `&platform=windows&arch=amd64&install_mode=${installMode}`;
+
+  if (!isAllowedRelayHubUrl(endpoint)) {
+    throw new Error('安全策略拦截：RelayHub 更新地址不在受信任域名白名单内。');
+  }
+
+  const resp = await fetchWithRetry(
+    endpoint,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': `MoJian-Markdown/${currentVersion}`,
+      },
+    },
+    '查询 RelayHub 最新版本失败'
+  );
+
+  if (resp.status === 401 || resp.status === 403) {
+    return parseRelayHubUpdateResponse(
+      { status: 'auth_required', error: `更新源需要鉴权访问（HTTP ${resp.status}）。` },
+      {
+        currentVersion,
+        platform: currentPlatform,
+        canSelfUpdate: process.platform === 'win32',
+        baseUrl,
+        repo: raw.repo,
+        hasToken: Boolean(raw.github_token),
+        isPortable: Boolean(portableExeFile),
+      }
+    );
+  }
+  if (resp.status === 404) {
+    return parseRelayHubUpdateResponse(
+      { status: 'no_release' },
+      {
+        currentVersion,
+        platform: currentPlatform,
+        canSelfUpdate: process.platform === 'win32',
+        baseUrl,
+        repo: raw.repo,
+        hasToken: Boolean(raw.github_token),
+        isPortable: Boolean(portableExeFile),
+      }
+    );
+  }
+  if (!resp.ok) {
+    throw new Error(`RelayHub 更新服务返回异常状态（HTTP ${resp.status}）。`);
+  }
+
+  const data = await resp.json();
+  return parseRelayHubUpdateResponse(data, {
+    currentVersion,
+    platform: currentPlatform,
+    canSelfUpdate: process.platform === 'win32',
+    baseUrl,
+    repo: raw.repo,
+    hasToken: Boolean(raw.github_token),
+    isPortable: Boolean(portableExeFile),
+  });
+}
+
 async function checkAppUpdate() {
   const raw = readRawSettings();
+  if (raw.provider === 'github') {
+    return checkAppUpdateGithub(raw);
+  }
+  return checkAppUpdateRelayHub(raw);
+}
+
+// Preserved GitHub Releases update checker (hidden from frontend UI by default).
+async function checkAppUpdateGithub(raw) {
   const repo = validateRepoSlug(raw.repo);
   const token = raw.github_token;
   const hasToken = Boolean(token);
@@ -239,6 +381,7 @@ async function checkAppUpdate() {
         tag_name: null,
         has_update: false,
         auth_required: true,
+        provider: 'github',
         status: 'auth_required',
         has_token: hasToken,
         repo,
@@ -330,6 +473,7 @@ async function checkAppUpdate() {
     tag_name: tagName || null,
     has_update: hasUpdate,
     auth_required: false,
+    provider: 'github',
     status: hasUpdate ? 'update_available' : 'up_to_date',
     has_token: hasToken,
     repo,
@@ -413,10 +557,15 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
       fs.unlinkSync(partPath);
     }
 
-    const useApiAsset = Boolean(token && check.api_asset_url);
+    const isGithub = check.provider === 'github';
+    const useApiAsset = Boolean(isGithub && token && check.api_asset_url);
     const downloadEndpoint = useApiAsset ? check.api_asset_url : check.download_url;
-    if (!isAllowedGithubDownloadUrl(downloadEndpoint)) {
-      throw new Error('安全策略拦截：安装包下载地址不在受信任的 GitHub 域名白名单内。');
+    if (isGithub) {
+      if (!isAllowedGithubDownloadUrl(downloadEndpoint)) {
+        throw new Error('安全策略拦截：安装包下载地址不在受信任的 GitHub 域名白名单内。');
+      }
+    } else if (!isAllowedRelayHubUrl(downloadEndpoint)) {
+      throw new Error('安全策略拦截：安装包下载地址不在受信任的 RelayHub 域名白名单内。');
     }
     const downloadHeaders = useApiAsset
       ? buildGithubHeaders(token, 'application/octet-stream')
@@ -560,10 +709,14 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
 
     // Gate 3: Mandatory SHA-256 verification against SHA256SUMS.txt
     const actualSha256 = hasher.digest('hex').toLowerCase();
-    const useApiChecksum = Boolean(token && check.checksum_api_url);
+    const useApiChecksum = Boolean(isGithub && token && check.checksum_api_url);
     const checksumEndpoint = useApiChecksum ? check.checksum_api_url : check.checksum_url;
-    if (!isAllowedGithubDownloadUrl(checksumEndpoint)) {
-      throw new Error('安全策略拦截：校验文件下载地址不在受信任的 GitHub 域名白名单内。');
+    if (isGithub) {
+      if (!isAllowedGithubDownloadUrl(checksumEndpoint)) {
+        throw new Error('安全策略拦截：校验文件下载地址不在受信任的 GitHub 域名白名单内。');
+      }
+    } else if (!isAllowedRelayHubUrl(checksumEndpoint)) {
+      throw new Error('安全策略拦截：校验文件下载地址不在受信任的 RelayHub 域名白名单内。');
     }
     const checksumHeaders = useApiChecksum
       ? buildGithubHeaders(token, 'application/octet-stream')
@@ -582,6 +735,9 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
     const expectedSha256 = parseSha256ForAsset(sumText, safeAssetName);
     if (!expectedSha256) {
       throw new Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 对应的校验指纹，已中止更新。`);
+    }
+    if (check.expected_sha256 && check.expected_sha256 !== expectedSha256) {
+      throw new Error('发布元数据与 SHA256SUMS.txt 校验指纹不一致，已中止更新。');
     }
     if (expectedSha256 !== actualSha256) {
       throw new Error(
@@ -704,7 +860,7 @@ async function downloadAndApplyUpdate(onProgress, onBeforeExit) {
 
 async function openExternalUrl(rawUrl) {
   if (!isAllowedExternalUrl(rawUrl)) {
-    throw new Error('安全策略拦截：仅允许打开 https://github.com/ 链接。');
+    throw new Error('安全策略拦截：仅允许打开受信任的 RelayHub 或 GitHub HTTPS 链接。');
   }
   const canonical = new URL(String(rawUrl).trim()).toString();
   await shell.openExternal(canonical);

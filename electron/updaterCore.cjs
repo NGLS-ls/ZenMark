@@ -1,5 +1,10 @@
 const path = require('path');
 
+const DEFAULT_UPDATE_PROVIDER = 'relayhub';
+const DEFAULT_RELAYHUB_BASE_URL = 'https://sz.nglsls.site/ae/dashbord';
+const DEFAULT_RELAYHUB_APP_SLUG = 'zenmark';
+const DEFAULT_RELAYHUB_CHANNEL = 'stable';
+const DEFAULT_RELAYHUB_ALLOWED_HOST = 'sz.nglsls.site';
 const DEFAULT_GITHUB_REPO = 'NGLS-ls/ZenMark';
 const MIN_INSTALLER_BYTES = 1_000_000;
 const MAX_INSTALLER_BYTES = 500 * 1024 * 1024;
@@ -202,13 +207,168 @@ function verifyPeMagicHeader(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 2 && buf[0] === 0x4d && buf[1] === 0x5a;
 }
 
+function normalizeUpdateProvider(raw) {
+  return String(raw || '').trim().toLowerCase() === 'github' ? 'github' : 'relayhub';
+}
+
+function validateRelayHubSlug(raw) {
+  const slug = String(raw || '').trim().toLowerCase();
+  if (!slug || !/^[a-z0-9][a-z0-9_-]*$/.test(slug)) {
+    throw new Error('RelayHub 应用标识无效，仅允许小写字母、数字、- 和 _');
+  }
+  return slug;
+}
+
+function normalizeRelayHubChannel(raw) {
+  const ch = String(raw || '').trim().toLowerCase();
+  return ch === 'beta' || ch === 'nightly' ? ch : DEFAULT_RELAYHUB_CHANNEL;
+}
+
 /**
- * Strict external URL allowlist for updater: only permits `https://github.com/`.
+ * Strict HTTPS host allowlist for RelayHub URLs (rejects userinfo and host spoofing).
+ */
+function isAllowedRelayHubUrl(rawUrl, allowedHost = DEFAULT_RELAYHUB_ALLOWED_HOST) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return parsed.hostname.toLowerCase() === String(allowedHost || DEFAULT_RELAYHUB_ALLOWED_HOST).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Select best asset from a RelayHub update check response.
+ */
+function selectRelayHubAsset(data, platform = 'windows', options = {}) {
+  const matched = data && data.matched_asset;
+  if (matched && matched.filename && matched.download_url) {
+    return matched;
+  }
+  const list = Array.isArray(data?.assets) ? data.assets : [];
+  const lower = (a) => String(a?.filename || '').toLowerCase();
+  if (platform === 'android') {
+    const apks = list.filter((a) => lower(a).endsWith('.apk') && !lower(a).includes('unsigned'));
+    return apks[0] || null;
+  }
+  const exes = list.filter((a) => lower(a).endsWith('.exe'));
+  const isPortable = Boolean(options?.isPortable);
+  const setup = exes.find((a) => lower(a).includes('setup') || lower(a).includes('installer'));
+  const portable = exes.find((a) => lower(a).includes('portable'));
+  return (isPortable ? portable || setup : setup || portable) || exes[0] || null;
+}
+
+/**
+ * Map a RelayHub `/api/v1/updates/{app}/latest` JSON payload into UpdateCheckResult.
+ */
+function parseRelayHubUpdateResponse(
+  data,
+  { currentVersion, platform = 'windows', canSelfUpdate = false, baseUrl = DEFAULT_RELAYHUB_BASE_URL, repo = DEFAULT_GITHUB_REPO, hasToken = false, isPortable = false }
+) {
+  const portalUrl = String(baseUrl || DEFAULT_RELAYHUB_BASE_URL).trim().replace(/\/+$/, '');
+  const serverStatus = String(data?.status || 'error').trim().toLowerCase();
+  const base = {
+    current_version: currentVersion,
+    latest_version: null,
+    tag_name: null,
+    has_update: false,
+    auth_required: false,
+    provider: 'relayhub',
+    has_token: Boolean(hasToken),
+    repo,
+    platform,
+    can_self_update: Boolean(canSelfUpdate),
+    release_title: null,
+    release_notes: null,
+    release_url: portalUrl,
+    published_at: null,
+    asset_name: null,
+    asset_size: null,
+    download_url: null,
+    api_asset_url: null,
+    checksum_url: null,
+    checksum_api_url: null,
+    expected_sha256: null,
+  };
+
+  if (serverStatus === 'auth_required') {
+    return {
+      ...base,
+      status: 'auth_required',
+      auth_required: true,
+      detail: data?.error || '更新源需要鉴权访问（401/403）。',
+    };
+  }
+  if (serverStatus === 'no_release') {
+    return {
+      ...base,
+      status: 'no_release',
+      detail: '当前频道暂无已发布的正式版本。',
+    };
+  }
+  if (serverStatus === 'error') {
+    return {
+      ...base,
+      status: 'error',
+      detail: data?.error || '检查更新失败。',
+    };
+  }
+
+  const latestVersion = String(data?.latest_version || '').trim().replace(/^[vV]/, '');
+  const tagName = String(data?.tag_name || (latestVersion ? `v${latestVersion}` : '')).trim();
+  const hasUpdate =
+    Boolean(latestVersion) &&
+    serverStatus !== 'up_to_date' &&
+    isNewerVersion(currentVersion, latestVersion);
+
+  if (!hasUpdate) {
+    return {
+      ...base,
+      status: latestVersion ? 'up_to_date' : 'error',
+      latest_version: latestVersion || null,
+      tag_name: tagName || null,
+      published_at: data?.published_at || null,
+      detail: latestVersion
+        ? `当前 v${currentVersion} 已是最新版本。`
+        : '更新服务未返回有效版本号。',
+    };
+  }
+
+  const asset = selectRelayHubAsset(data, platform, { isPortable });
+  const assetSha = String(asset?.sha256 || '').trim().toLowerCase();
+  return {
+    ...base,
+    status: 'update_available',
+    has_update: true,
+    latest_version: latestVersion,
+    tag_name: tagName || `v${latestVersion}`,
+    release_title: data?.title || `v${latestVersion}`,
+    release_notes: data?.release_notes || null,
+    published_at: data?.published_at || null,
+    asset_name: asset?.filename || null,
+    asset_size: typeof asset?.size_bytes === 'number' ? asset.size_bytes : null,
+    download_url: asset?.download_url || null,
+    checksum_url: data?.sha256sums_url || null,
+    expected_sha256: /^[a-f0-9]{64}$/.test(assetSha) ? assetSha : null,
+    detail: asset
+      ? canSelfUpdate
+        ? `发现新版本 v${latestVersion}，支持 SHA-256 校验并自动安装升级。`
+        : `发现新版本 v${latestVersion}，可立即下载新版安装包覆盖升级。`
+      : `发现新版本 v${latestVersion}，但当前更新源暂未匹配到对应平台安装包。`,
+  };
+}
+
+/**
+ * Strict external URL allowlist for updater: permits pinned RelayHub host or `https://github.com/`.
  */
 function isAllowedExternalUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com';
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === DEFAULT_RELAYHUB_ALLOWED_HOST || host === 'github.com';
   } catch {
     return false;
   }
@@ -543,6 +703,10 @@ function extractMarkdownFileArgs(argv, isPackaged) {
 function sanitizeSettingsForRenderer(settings, { currentVersion, platform, canSelfUpdate }) {
   return {
     current_version: String(currentVersion || '1.0.0'),
+    provider: normalizeUpdateProvider(settings?.provider),
+    relayhub_base_url: String(settings?.relayhub_base_url || DEFAULT_RELAYHUB_BASE_URL),
+    relayhub_app_slug: String(settings?.relayhub_app_slug || DEFAULT_RELAYHUB_APP_SLUG),
+    relayhub_channel: normalizeRelayHubChannel(settings?.relayhub_channel),
     repo: String(settings?.repo || DEFAULT_GITHUB_REPO),
     has_token: Boolean(settings?.github_token && String(settings.github_token).trim().length > 0),
     platform: platform || 'windows',
@@ -551,18 +715,29 @@ function sanitizeSettingsForRenderer(settings, { currentVersion, platform, canSe
 }
 
 module.exports = {
+  DEFAULT_UPDATE_PROVIDER,
+  DEFAULT_RELAYHUB_BASE_URL,
+  DEFAULT_RELAYHUB_APP_SLUG,
+  DEFAULT_RELAYHUB_CHANNEL,
+  DEFAULT_RELAYHUB_ALLOWED_HOST,
   DEFAULT_GITHUB_REPO,
   MIN_INSTALLER_BYTES,
   MAX_INSTALLER_BYTES,
   UTF8_BOM,
   isUncPath,
   sanitizeFilename,
+  normalizeUpdateProvider,
+  validateRelayHubSlug,
+  normalizeRelayHubChannel,
   validateRepoSlug,
   parseSemver,
   isNewerVersion,
   selectReleaseAssets,
+  selectRelayHubAsset,
+  parseRelayHubUpdateResponse,
   parseSha256ForAsset,
   verifyPeMagicHeader,
+  isAllowedRelayHubUrl,
   isAllowedExternalUrl,
   isAllowedGithubDownloadUrl,
   canonicalizeSafeDocumentLink,

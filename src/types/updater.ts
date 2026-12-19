@@ -1,7 +1,13 @@
 export type UpdaterPlatform = 'windows' | 'darwin' | 'linux' | 'android' | 'web';
 
+export type UpdaterProvider = 'relayhub' | 'github';
+
 export interface UpdaterSettingsView {
   current_version: string;
+  provider?: UpdaterProvider;
+  relayhub_base_url?: string;
+  relayhub_app_slug?: string;
+  relayhub_channel?: string;
   repo: string;
   has_token: boolean;
   platform: UpdaterPlatform;
@@ -9,6 +15,10 @@ export interface UpdaterSettingsView {
 }
 
 export interface SaveUpdaterSettingsPayload {
+  provider?: UpdaterProvider;
+  relayhub_base_url?: string;
+  relayhub_app_slug?: string;
+  relayhub_channel?: string;
   repo: string;
   github_token: string | null;
   clear_token: boolean;
@@ -20,7 +30,8 @@ export interface UpdateCheckResult {
   tag_name: string | null;
   has_update: boolean;
   auth_required: boolean;
-  status?: 'up_to_date' | 'update_available' | 'auth_required' | 'rate_limited' | 'error';
+  provider?: UpdaterProvider;
+  status?: 'up_to_date' | 'update_available' | 'no_release' | 'auth_required' | 'rate_limited' | 'error';
   has_token: boolean;
   repo: string;
   platform: UpdaterPlatform;
@@ -35,6 +46,7 @@ export interface UpdateCheckResult {
   api_asset_url?: string | null;
   checksum_url: string | null;
   checksum_api_url?: string | null;
+  expected_sha256?: string | null;
   detail: string;
 }
 

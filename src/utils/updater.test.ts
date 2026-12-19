@@ -3,9 +3,15 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
   DEFAULT_GITHUB_REPO,
+  DEFAULT_RELAYHUB_ALLOWED_HOST,
+  DEFAULT_RELAYHUB_APP_SLUG,
+  DEFAULT_RELAYHUB_BASE_URL,
+  DEFAULT_UPDATE_PROVIDER,
   formatErrorChain,
   isAllowedExternalUrl,
+  isAllowedRelayHubUrl,
   isNewerVersion,
+  parseRelayHubUpdateResponse,
   parseSemver,
   parseSha256ForAsset,
   selectReleaseAssets,
@@ -14,7 +20,12 @@ import {
 
 const require = createRequire(import.meta.url);
 const electronCore = require('../../electron/updaterCore.cjs') as {
+  DEFAULT_UPDATE_PROVIDER: string;
+  DEFAULT_RELAYHUB_BASE_URL: string;
+  DEFAULT_RELAYHUB_APP_SLUG: string;
   DEFAULT_GITHUB_REPO: string;
+  isAllowedRelayHubUrl: (rawUrl: string, allowedHost?: string) => boolean;
+  parseRelayHubUpdateResponse: (data: Record<string, unknown>, meta: Record<string, unknown>) => Record<string, unknown>;
   UTF8_BOM: Buffer;
   validateRepoSlug: (raw: string) => string;
   parseSemver: (raw: string) => { major: number; minor: number; patch: number; prerelease: string | null } | null;
@@ -137,14 +148,70 @@ test('selectReleaseAssets matches NSIS setup installer, portable fallback, Andro
   assert.equal(winCore.checksumAsset?.name, 'SHA256SUMS.txt');
 });
 
-test('isAllowedExternalUrl strictly permits only https://github.com/ URLs', () => {
+test('isAllowedExternalUrl strictly permits only pinned RelayHub host or https://github.com/ URLs', () => {
   for (const check of [isAllowedExternalUrl, electronCore.isAllowedExternalUrl]) {
+    assert.equal(check('https://sz.nglsls.site/ae/dashbord'), true);
     assert.equal(check('https://github.com/NGLS-ls/ZenMark/releases/tag/v1.0.0'), true);
+    assert.equal(check('http://sz.nglsls.site/ae/dashbord'), false);
+    assert.equal(check('https://user:pass@sz.nglsls.site/ae/dashbord'), false);
+    assert.equal(check('https://sz.nglsls.site.evil.com/ae/dashbord'), false);
     assert.equal(check('http://github.com/NGLS-ls/ZenMark'), false);
     assert.equal(check('https://evil.com/github.com/NGLS-ls/ZenMark'), false);
     assert.equal(check('https://github.com.evil.com/x'), false);
     assert.equal(check('javascript:alert(1)'), false);
     assert.equal(check('file:///C:/Windows/System32/calc.exe'), false);
+  }
+});
+
+test('RelayHub defaults, HTTPS allowlist, and explicit status enum mapping match contract', () => {
+  assert.equal(DEFAULT_UPDATE_PROVIDER, 'relayhub');
+  assert.equal(electronCore.DEFAULT_UPDATE_PROVIDER, 'relayhub');
+  assert.equal(DEFAULT_RELAYHUB_BASE_URL, 'https://sz.nglsls.site/ae/dashbord');
+  assert.equal(electronCore.DEFAULT_RELAYHUB_BASE_URL, 'https://sz.nglsls.site/ae/dashbord');
+  assert.equal(DEFAULT_RELAYHUB_APP_SLUG, 'zenmark');
+  assert.equal(electronCore.DEFAULT_RELAYHUB_APP_SLUG, 'zenmark');
+
+  for (const check of [isAllowedRelayHubUrl, electronCore.isAllowedRelayHubUrl]) {
+    assert.equal(check(`https://${DEFAULT_RELAYHUB_ALLOWED_HOST}/ae/dashbord/api/v1/updates/zenmark/latest`), true);
+    assert.equal(check(`http://${DEFAULT_RELAYHUB_ALLOWED_HOST}/ae/dashbord/dl/a.exe`), false);
+    assert.equal(check(`https://u:p@${DEFAULT_RELAYHUB_ALLOWED_HOST}/ae/dashbord/dl/a.exe`), false);
+    assert.equal(check('https://github.com/NGLS-ls/ZenMark'), false);
+  }
+
+  const sha = 'c'.repeat(64);
+  const availPayload = {
+    status: 'update_available',
+    latest_version: '2.0.0',
+    title: 'ZenMark v2.0.0',
+    release_notes: 'RelayHub notes',
+    sha256sums_url: `${DEFAULT_RELAYHUB_BASE_URL}/api/v1/updates/zenmark/2.0.0/SHA256SUMS.txt`,
+    matched_asset: {
+      filename: 'MoJian-Markdown-Setup-2.0.0.exe',
+      size_bytes: 50_000_000,
+      sha256: sha,
+      download_url: `${DEFAULT_RELAYHUB_BASE_URL}/dl/apps/zenmark/2.0.0/MoJian-Markdown-Setup-2.0.0.exe`,
+    },
+  };
+
+  const webParsed = parseRelayHubUpdateResponse(availPayload, { currentVersion: '1.0.0', platform: 'windows' });
+  assert.equal(webParsed.provider, 'relayhub');
+  assert.equal(webParsed.status, 'update_available');
+  assert.equal(webParsed.has_update, true);
+  assert.equal(webParsed.expected_sha256, sha);
+
+  const elecParsed = electronCore.parseRelayHubUpdateResponse(availPayload, { currentVersion: '1.0.0', platform: 'windows', canSelfUpdate: true });
+  assert.equal(elecParsed.provider, 'relayhub');
+  assert.equal(elecParsed.status, 'update_available');
+  assert.equal(elecParsed.has_update, true);
+  assert.equal(elecParsed.expected_sha256, sha);
+
+  for (const st of ['auth_required', 'no_release', 'error']) {
+    const r1 = parseRelayHubUpdateResponse({ status: st, error: 'msg' }, { currentVersion: '1.0.0', platform: 'windows' });
+    const r2 = electronCore.parseRelayHubUpdateResponse({ status: st, error: 'msg' }, { currentVersion: '1.0.0', platform: 'windows' });
+    assert.equal(r1.status, st);
+    assert.equal(r1.has_update, false);
+    assert.equal(r2.status, st);
+    assert.equal(r2.has_update, false);
   }
 });
 
