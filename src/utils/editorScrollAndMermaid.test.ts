@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { computeEditorScrollState } from './editorScrollUtils';
 import { buildStateDiagramFallback } from './mermaidRender';
 import {
+  hasAdvancedFlowchartSyntax,
+  parseMermaidToCanvas,
+  wrapCanvasNodeLabel,
+} from './diagramCanvasModel';
+import {
   dedupeLocalDocs,
   mergeHydratedDocs,
   normalizeLocalFilePath,
@@ -209,5 +214,34 @@ describe('editorScrollUtils, localDocStore dedupe & mermaidRender', () => {
       buildStateDiagramFallback('flowchart LR\n  A["HostCommand::Alert"] --> B'),
       null
     );
+  });
+
+  it('preserves subgraph architecture flowcharts in lossless mode and wraps long canvas labels cleanly', () => {
+    const subgraphTopology = [
+      'flowchart TD',
+      '    subgraph UserProc["用户与外部生态"]',
+      '        User["桌面用户 (指针 / 键盘 / 托盘)"]',
+      '    end',
+      '    User <--> Hooks["OutsideHook (WH_MOUSE_LL)"]',
+    ].join('\n');
+
+    assert.equal(hasAdvancedFlowchartSyntax(subgraphTopology), true);
+    // Must return null so GraphicalDiagramEditor opens in lossless Mermaid mode instead of creating a bogus "end" node
+    assert.equal(parseMermaidToCanvas(subgraphTopology), null);
+
+    // Simple flat flowcharts still parse cleanly into interactive canvas
+    const simpleFlow = 'flowchart LR\n  A["起草文档"] --> B["发布"]';
+    assert.equal(hasAdvancedFlowchartSyntax(simpleFlow), false);
+    const parsed = parseMermaidToCanvas(simpleFlow);
+    assert.ok(parsed);
+    assert.equal(parsed.nodes.length, 2);
+
+    // Long technical label wraps cleanly into at most 2 lines without overflowing box width
+    const wrapped = wrapCanvasNodeLabel(
+      'Windows 11/10 (DWM / Explorer / UIA / CredMan / 通知)',
+      220
+    );
+    assert.equal(wrapped.length, 2);
+    assert.ok(wrapped[0].length > 0 && wrapped[1].length > 0);
   });
 });

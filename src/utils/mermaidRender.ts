@@ -114,6 +114,9 @@ export async function renderMermaidSvgSafe({
         suppressErrorRendering: true,
         theme: isDark ? 'dark' : 'neutral',
         securityLevel: 'strict',
+        htmlLabels: false,
+        flowchart: { htmlLabels: false },
+        class: { htmlLabels: false },
         fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
       });
 

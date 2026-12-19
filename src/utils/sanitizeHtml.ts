@@ -1,21 +1,29 @@
-import DOMPurify from 'dompurify';
+import DOMPurify, { type Config as DOMPurifyConfig } from 'dompurify';
+
+type ExtendedDOMPurifyConfig = DOMPurifyConfig & {
+  HTML_INTEGRATION_POINTS?: Record<string, boolean>;
+};
 
 const FORBID_TAGS = ['script', 'iframe', 'object', 'embed', 'form', 'input', 'textarea', 'button'];
 
 /**
  * Sanitize Mermaid/Canvas SVG before mounting into DOM via dangerouslySetInnerHTML.
- * Preserves Mermaid's <foreignObject> labels while stripping all script/event-handler XSS vectors.
+ * Enables DOMPurify's `HTML_INTEGRATION_POINTS.foreignobject` so Mermaid <foreignObject>
+ * HTML labels (<div>/<span>/<p>) are preserved while stripping all script/event-handler XSS vectors.
  */
 export function sanitizeSvgHtml(rawSvg: string): string {
   if (!rawSvg) return '';
   if (typeof window === 'undefined' || typeof DOMPurify?.sanitize !== 'function') {
     return rawSvg;
   }
-  return DOMPurify.sanitize(rawSvg, {
+  const config: ExtendedDOMPurifyConfig = {
     USE_PROFILES: { svg: true, svgFilters: true, html: true },
     ADD_TAGS: ['foreignObject'],
+    ADD_ATTR: ['xmlns'],
+    HTML_INTEGRATION_POINTS: { foreignobject: true },
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
-  });
+  };
+  return DOMPurify.sanitize(rawSvg, config) as string;
 }
 
 /**
@@ -26,10 +34,12 @@ export function sanitizeMarkdownHtml(rawHtml: string): string {
   if (typeof window === 'undefined' || typeof DOMPurify?.sanitize !== 'function') {
     return rawHtml;
   }
-  return DOMPurify.sanitize(rawHtml, {
+  const config: ExtendedDOMPurifyConfig = {
     USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
     ADD_TAGS: ['foreignObject', 'input', 'button'],
+    HTML_INTEGRATION_POINTS: { foreignobject: true },
     ADD_ATTR: [
+      'xmlns',
       'target',
       'rel',
       'type',
@@ -47,7 +57,8 @@ export function sanitizeMarkdownHtml(rawHtml: string): string {
       'data-node-y',
     ],
     FORBID_TAGS: FORBID_TAGS.filter((t) => t !== 'input' && t !== 'button'),
-  });
+  };
+  return DOMPurify.sanitize(rawHtml, config) as string;
 }
 
 /**

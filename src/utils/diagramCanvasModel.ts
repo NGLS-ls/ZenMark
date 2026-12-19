@@ -52,6 +52,75 @@ export function getNodeWidth(label: string, shape: NodeShape): number {
   return shape === 'diamond' ? Math.max(134, base + 18) : base;
 }
 
+function charVisualWidth(ch: string): number {
+  return ch.charCodeAt(0) > 255 ? 13.2 : 7.6;
+}
+
+/**
+ * Wrap a canvas node label into 1–2 lines that fit cleanly within `maxWidthPx`
+ * so long technical labels never bleed outside node boxes onto neighbors.
+ */
+export function wrapCanvasNodeLabel(label: string, maxWidthPx: number): string[] {
+  const text = String(label || '').trim();
+  if (!text) return [''];
+  const budget = Math.max(72, maxWidthPx);
+
+  const measure = (s: string) => Array.from(s).reduce((sum, ch) => sum + charVisualWidth(ch), 0);
+  if (measure(text) <= budget) return [text];
+
+  const chars = Array.from(text);
+  let splitIdx = 0;
+  let acc = 0;
+  let lastBreakIdx = -1;
+  for (let i = 0; i < chars.length; i++) {
+    acc += charVisualWidth(chars[i]);
+    if (/[\s/\-:,|]/.test(chars[i]) && i > 0) {
+      lastBreakIdx = i + 1;
+    }
+    if (acc > budget) {
+      splitIdx = lastBreakIdx > Math.floor(i * 0.45) ? lastBreakIdx : Math.max(1, i);
+      break;
+    }
+  }
+  if (splitIdx <= 0) return [text];
+
+  const line1 = chars.slice(0, splitIdx).join('').trim();
+  const restChars = chars.slice(splitIdx);
+  const restStr = restChars.join('').trim();
+  if (!restStr) return [line1];
+  if (measure(restStr) <= budget) return [line1, restStr];
+
+  // Truncate second line cleanly with ellipsis
+  let line2 = '';
+  let w2 = 0;
+  const ellipsisBudget = budget - 11;
+  for (const ch of Array.from(restStr)) {
+    const cw = charVisualWidth(ch);
+    if (w2 + cw > ellipsisBudget) break;
+    line2 += ch;
+    w2 += cw;
+  }
+  return [line1, `${line2.trimEnd()}…`];
+}
+
+/**
+ * Detect Mermaid flowchart constructs (subgraphs, bidirectional arrows, class/click directives)
+ * that cannot be losslessly flattened into the 2D single-layer drag canvas.
+ */
+export function hasAdvancedFlowchartSyntax(code: string): boolean {
+  const lines = code.trim().split('\n');
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('%%')) continue;
+    if (/^subgraph\b/i.test(line)) return true;
+    if (/^end\s*$/i.test(line)) return true;
+    if (/^direction\s+(?:LR|RL|TB|TD|BT)\b/i.test(line)) return true;
+    if (/^(?:class|linkStyle|click)\s+/i.test(line)) return true;
+    if (/(?:<-->|<-+->|<-\.->|<==>|o--o|x--x|:::)/.test(line)) return true;
+  }
+  return false;
+}
+
 export const NODE_COLORS = [
   { id: 'slate', label: '默认中性', hex: '#3B82F6' },
   { id: 'emerald', label: '青翠绿', hex: '#10B981' },
@@ -870,6 +939,12 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
 
   if (headerIdx === -1) return null;
 
+  // Preserve complex hierarchical flowcharts (subgraph / bidirectional arrows / class styling)
+  // in lossless Mermaid mode instead of destructively flattening them onto the 2D canvas.
+  if (!hasPersistedCanvasLayout(code) && hasAdvancedFlowchartSyntax(code)) {
+    return null;
+  }
+
   const nodeMap = new Map<string, CanvasNode>();
   const styleColors = new Map<string, string>();
   const edges: CanvasEdge[] = [];
@@ -924,7 +999,14 @@ export function parseMermaidToCanvas(code: string): DiagramCanvasState | null {
       continue;
     }
 
-    if (line.startsWith('%%') || line.startsWith('classDef ')) {
+    if (
+      line.startsWith('%%') ||
+      line.startsWith('classDef ') ||
+      /^subgraph\b/i.test(line) ||
+      /^end\s*$/i.test(line) ||
+      /^direction\s+/i.test(line) ||
+      /^(?:class|linkStyle|click)\s+/i.test(line)
+    ) {
       continue;
     }
 
@@ -1145,7 +1227,16 @@ export function renderCanvasToSvg(
       shapeSvg = `<rect x="0" y="0" width="${w}" height="${h}" rx="${rx}" fill="${surfaceColor}" stroke="${stroke}" stroke-width="1.75" />`;
     }
 
-    return `<g data-node-id="${escapeSvgXml(node.id)}" data-node-x="${Math.round(node.x)}" data-node-y="${Math.round(node.y)}" transform="translate(${Math.round(node.x)}, ${Math.round(node.y)})">${shapeSvg}<text x="${w / 2}" y="${h / 2}" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" font-family="'Plus Jakarta Sans', 'Noto Sans SC', sans-serif" fill="${textColor}">${escapeSvgXml(node.label)}</text></g>`;
+    const labelLines = wrapCanvasNodeLabel(
+      node.label,
+      node.shape === 'diamond' ? w * 0.62 : w - 24
+    );
+    const labelSvg =
+      labelLines.length === 1
+        ? `<text x="${w / 2}" y="${h / 2}" text-anchor="middle" dominant-baseline="central" font-size="13" font-weight="500" font-family="'Plus Jakarta Sans', 'Noto Sans SC', sans-serif" fill="${textColor}">${escapeSvgXml(labelLines[0])}</text>`
+        : `<text x="${w / 2}" y="${h / 2 - 8}" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="500" font-family="'Plus Jakarta Sans', 'Noto Sans SC', sans-serif" fill="${textColor}"><tspan x="${w / 2}">${escapeSvgXml(labelLines[0])}</tspan><tspan x="${w / 2}" dy="16">${escapeSvgXml(labelLines[1])}</tspan></text>`;
+
+    return `<g data-node-id="${escapeSvgXml(node.id)}" data-node-x="${Math.round(node.x)}" data-node-y="${Math.round(node.y)}" transform="translate(${Math.round(node.x)}, ${Math.round(node.y)})">${shapeSvg}${labelSvg}</g>`;
   });
 
   const labelSvgParts = renderedEdges

@@ -36,6 +36,7 @@ import {
   serializeCanvasToMermaid,
   snapNodeToAlignmentGuides,
   translateSelectedNodes,
+  wrapCanvasNodeLabel,
   type CanvasEdge,
   type CanvasNode,
   type EdgeRouting,
@@ -75,7 +76,9 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   onSave,
 }) => {
   const [selectedType, setSelectedType] = useState<DiagramType>('flowchart');
+  const [rawFlowchartMode, setRawFlowchartMode] = useState<boolean>(false);
   const [showCodeDrawer, setShowCodeDrawer] = useState(false);
+  const isCanvasMode = selectedType === 'flowchart' && !rawFlowchartMode;
 
   // Interactive Graphical Canvas State (Flowchart / Architecture)
   const [direction, setDirection] = useState<'LR' | 'TD'>('LR');
@@ -245,6 +248,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       const parsedCanvas = parseMermaidToCanvas(trimmed);
       if (parsedCanvas) {
         setSelectedType('flowchart');
+        setRawFlowchartMode(false);
         setDirection(parsedCanvas.direction);
         setEdgeRouting(parsedCanvas.edgeRouting || 'orthogonal');
         setNodes(parsedCanvas.nodes);
@@ -253,6 +257,15 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
         setSelectedEdgeId(null);
         return;
       }
+
+      if (/^(?:%%[^\n]*\n\s*)*(?:flowchart|graph)\s+/i.test(trimmed)) {
+        setSelectedType('flowchart');
+        setRawFlowchartMode(true);
+        setRawCode(trimmed);
+        return;
+      }
+
+      setRawFlowchartMode(false);
 
       if (trimmed.startsWith('sequenceDiagram')) {
         setSelectedType('sequence');
@@ -331,6 +344,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     } else {
       const def = createDefaultCanvasState();
       setSelectedType('flowchart');
+      setRawFlowchartMode(false);
       setDirection(def.direction);
       setEdgeRouting(def.edgeRouting || 'orthogonal');
       setNodes(def.nodes);
@@ -341,8 +355,11 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
   }, [open, initialCode]);
 
   const computeCurrentMermaidCode = useCallback(() => {
-    if (selectedType === 'flowchart') {
+    if (isCanvasMode) {
       return serializeCanvasToMermaid({ direction, edgeRouting, nodes, edges });
+    }
+    if (selectedType === 'flowchart' && rawFlowchartMode) {
+      return rawCode;
     }
     if (selectedType === 'sequence') {
       const idMap = new Map<string, string>();
@@ -365,15 +382,15 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       return generatePieFromSlices(pieTitle, pieSlices);
     }
     return rawCode;
-  }, [selectedType, direction, edgeRouting, nodes, edges, seqActors, seqMessages, pieTitle, pieSlices, rawCode]);
+  }, [isCanvasMode, rawFlowchartMode, selectedType, direction, edgeRouting, nodes, edges, seqActors, seqMessages, pieTitle, pieSlices, rawCode]);
 
   // Compute live Mermaid code lazily: skip heavy flowchart serialization during active node dragging when code drawer is closed
   const generatedMermaidCode = useMemo(() => {
-    if (selectedType === 'flowchart' && isDraggingNodes && !showCodeDrawer) {
+    if (isCanvasMode && isDraggingNodes && !showCodeDrawer) {
       return '';
     }
     return computeCurrentMermaidCode();
-  }, [selectedType, isDraggingNodes, showCodeDrawer, computeCurrentMermaidCode]);
+  }, [isCanvasMode, isDraggingNodes, showCodeDrawer, computeCurrentMermaidCode]);
 
   const nodeByIdMap = useMemo(() => {
     const map = new Map<string, CanvasNode>();
@@ -405,9 +422,9 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     return list;
   }, [edges, nodeByIdMap, edgeRouting, direction]);
 
-  // Render Mermaid SVG for non-canvas modes (Sequence / Pie / Mindmap / Gantt / Class / ER / State)
+  // Render Mermaid SVG for non-canvas modes (Complex Subgraph Flowchart / Sequence / Pie / Mindmap / Gantt / Class / ER / State)
   useEffect(() => {
-    if (!open || selectedType === 'flowchart') return;
+    if (!open || isCanvasMode) return;
     let cancelled = false;
 
     const timer = window.setTimeout(async () => {
@@ -435,7 +452,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, selectedType, generatedMermaidCode, colorMode]);
+  }, [open, isCanvasMode, generatedMermaidCode, colorMode]);
 
   const selectedNodeSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
   const selectedNodes = useMemo(
@@ -500,7 +517,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
   // Native non-passive touchmove guard on SVG so Android/iOS WebView NEVER hijacks drags into native scroll
   useEffect(() => {
-    if (!open || selectedType !== 'flowchart') return;
+    if (!open || !isCanvasMode) return;
     const svg = svgRef.current;
     if (!svg) return;
     const preventNativeTouchScroll = (e: TouchEvent) => {
@@ -512,7 +529,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
     return () => {
       svg.removeEventListener('touchmove', preventNativeTouchScroll);
     };
-  }, [open, selectedType]);
+  }, [open, isCanvasMode]);
 
   // Smooth edge auto-scroll loop while dragging nodes close to any canvas viewport border
   useEffect(() => {
@@ -560,7 +577,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
   // Window-level pointermove / pointerup listeners so fast drags & mobile touches NEVER drop
   useEffect(() => {
-    if (!open || selectedType !== 'flowchart') return;
+    if (!open || !isCanvasMode) return;
 
     const handleWindowPointerMove = (e: PointerEvent) => {
       const g = gestureRef.current;
@@ -658,11 +675,11 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
       window.removeEventListener('pointerup', finishGesture);
       window.removeEventListener('pointercancel', finishGesture);
     };
-  }, [open, selectedType, applyNodeDragAtClient, getSvgCoords]);
+  }, [open, isCanvasMode, applyNodeDragAtClient, getSvgCoords]);
 
   // Keyboard shortcuts inside flowchart editor (Ctrl/Cmd+A, Delete/Backspace, Escape)
   useEffect(() => {
-    if (!open || selectedType !== 'flowchart') return;
+    if (!open || !isCanvasMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -706,6 +723,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
   const handleSelectDiagramType = (type: DiagramType) => {
     setSelectedType(type);
+    setRawFlowchartMode(false);
     const tpl = DIAGRAM_TEMPLATES.find((t) => t.type === type);
     if (tpl && type !== 'flowchart' && type !== 'sequence' && type !== 'pie') {
       setRawCode(tpl.code);
@@ -890,7 +908,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
   const handleExportSvg = () => {
     let svgContent = previewSvg;
-    if (selectedType === 'flowchart') {
+    if (isCanvasMode) {
       svgContent = renderCanvasToSvg(
         { direction, edgeRouting, nodes, edges },
         { isDark: colorMode === 'dark', idPrefix: 'mojian-export' }
@@ -933,9 +951,11 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
               图形化图表编辑器
             </h2>
             <p className="hidden sm:block text-xs mt-0.5" style={{ color: 'var(--md-muted)' }}>
-              {selectedType === 'flowchart'
+              {isCanvasMode
                 ? '直接拖拽节点、双击空白新建、点击「连线工具」连接箭头，无需手写 Mermaid 代码'
-                : '可视化添加与编辑元素，右侧实时呈现图表并一键嵌入文档'}
+                : rawFlowchartMode
+                  ? '该拓扑图包含子图 (subgraph) 或高级语法，已自动使用无损源码与实时渲染预览模式'
+                  : '可视化添加与编辑元素，右侧实时呈现图表并一键嵌入文档'}
             </p>
           </div>
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -1008,7 +1028,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
           </div>
 
           {/* Direct Canvas Tools for Flowchart */}
-          {selectedType === 'flowchart' && (
+          {isCanvasMode && (
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
               <button
                 type="button"
@@ -1163,7 +1183,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
         {/* Main Workspace Body */}
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-          {selectedType === 'flowchart' ? (
+          {isCanvasMode ? (
             <>
               {/* Direct Manipulation Interactive SVG Canvas (4-way auto-expanding, smooth mobile drag & marquee multi-select) */}
               <div
@@ -1417,18 +1437,45 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                             />
                           )}
 
-                          <text
-                            x={w / 2}
-                            y={h / 2}
-                            textAnchor="middle"
-                            dominantBaseline="central"
-                            fontSize={13}
-                            fontWeight={500}
-                            fill="var(--md-text)"
-                            style={{ pointerEvents: 'none' }}
-                          >
-                            {node.label}
-                          </text>
+                          {(() => {
+                            const lines = wrapCanvasNodeLabel(
+                              node.label,
+                              node.shape === 'diamond' ? w * 0.62 : w - 24
+                            );
+                            if (lines.length === 1) {
+                              return (
+                                <text
+                                  x={w / 2}
+                                  y={h / 2}
+                                  textAnchor="middle"
+                                  dominantBaseline="central"
+                                  fontSize={13}
+                                  fontWeight={500}
+                                  fill="var(--md-text)"
+                                  style={{ pointerEvents: 'none' }}
+                                >
+                                  {lines[0]}
+                                </text>
+                              );
+                            }
+                            return (
+                              <text
+                                x={w / 2}
+                                y={h / 2 - 8}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                                fontSize={12}
+                                fontWeight={500}
+                                fill="var(--md-text)"
+                                style={{ pointerEvents: 'none' }}
+                              >
+                                <tspan x={w / 2}>{lines[0]}</tspan>
+                                <tspan x={w / 2} dy={16}>
+                                  {lines[1]}
+                                </tspan>
+                              </text>
+                            );
+                          })()}
                         </g>
                       );
                     })}
@@ -2145,18 +2192,32 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
                     </button>
                   </div>
                 ) : (
-                  <textarea
-                    value={rawCode}
-                    onChange={(e) => setRawCode(e.target.value)}
-                    aria-label="图表结构定义"
-                    spellCheck={false}
-                    className="flex-1 w-full min-h-[280px] p-3 text-xs font-mono leading-relaxed rounded-xl outline-none resize-none"
-                    style={{
-                      backgroundColor: 'var(--md-surface)',
-                      border: '1px solid var(--md-border)',
-                      color: 'var(--md-text)',
-                    }}
-                  />
+                  <>
+                    {selectedType === 'flowchart' && rawFlowchartMode && (
+                      <div
+                        className="px-3 py-2 rounded-lg text-[11px] leading-relaxed"
+                        style={{
+                          backgroundColor: 'var(--md-surface)',
+                          border: '1px solid var(--md-border)',
+                          color: 'var(--md-muted)',
+                        }}
+                      >
+                        检测到包含 <code className="font-mono">subgraph</code> 子图或双向连线等高级架构拓扑语法，已自动采用无损源码与实时渲染预览，防止画布降级破坏分层结构。
+                      </div>
+                    )}
+                    <textarea
+                      value={rawCode}
+                      onChange={(e) => setRawCode(e.target.value)}
+                      aria-label="图表结构定义"
+                      spellCheck={false}
+                      className="flex-1 w-full min-h-[280px] p-3 text-xs font-mono leading-relaxed rounded-xl outline-none resize-none"
+                      style={{
+                        backgroundColor: 'var(--md-surface)',
+                        border: '1px solid var(--md-border)',
+                        color: 'var(--md-text)',
+                      }}
+                    />
+                  </>
                 )}
 
                 {showCodeDrawer && (selectedType === 'sequence' || selectedType === 'pie') && (
@@ -2228,7 +2289,7 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
               onSave(computeCurrentMermaidCode());
               onClose();
             }}
-            disabled={selectedType !== 'flowchart' && Boolean(previewError)}
+            disabled={!isCanvasMode && Boolean(previewError)}
             className="px-4 py-2 text-xs font-medium rounded-lg text-white cursor-pointer disabled:opacity-50"
             style={{ backgroundColor: 'var(--md-accent)' }}
           >
