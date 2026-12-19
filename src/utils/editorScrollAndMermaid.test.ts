@@ -8,6 +8,13 @@ import {
   wrapCanvasNodeLabel,
 } from './diagramCanvasModel';
 import {
+  clampLightboxZoom,
+  computeFittedSvgBox,
+  parseSvgIntrinsicSize,
+  stepLightboxZoom,
+  wheelLightboxZoom,
+} from './lightboxUtils';
+import {
   dedupeLocalDocs,
   mergeHydratedDocs,
   normalizeLocalFilePath,
@@ -243,5 +250,22 @@ describe('editorScrollUtils, localDocStore dedupe & mermaidRender', () => {
     );
     assert.equal(wrapped.length, 2);
     assert.ok(wrapped[0].length > 0 && wrapped[1].length > 0);
+  });
+
+  it('clamps/steps lightbox zoom and computes aspect-fitted SVG preview boxes', () => {
+    assert.equal(clampLightboxZoom(0.05), 0.25);
+    assert.equal(clampLightboxZoom(9), 5);
+    assert.equal(stepLightboxZoom(1, 'in'), 1.25);
+    assert.equal(stepLightboxZoom(1, 'out'), 0.75);
+    assert.equal(stepLightboxZoom(2, 'in'), 2.5);
+    assert.ok(wheelLightboxZoom(1, -120) > 1);
+    assert.ok(wheelLightboxZoom(1, 120) < 1);
+
+    const parsed = parseSvgIntrinsicSize('<svg viewBox="0 0 1600 900" width="100%"></svg>');
+    assert.deepEqual(parsed, { width: 1600, height: 900 });
+    const fitted = computeFittedSvgBox(parsed, 1280, 800);
+    assert.ok(fitted.width <= Math.round(1280 * 0.84) + 1);
+    assert.ok(fitted.height <= Math.round(800 * 0.74) + 1);
+    assert.ok(Math.abs(fitted.width / fitted.height - 1600 / 900) < 0.05);
   });
 });

@@ -85,6 +85,8 @@ import {
   computeEditorScrollState,
   type EditorScrollJumpState,
 } from '../utils/editorScrollUtils';
+import type { LightboxMediaPayload } from '../utils/lightboxUtils';
+import { MediaLightbox } from './MediaLightbox';
 import {
   extractUrlAtOffset,
   isValidImageSrc,
@@ -322,6 +324,20 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     const [linkHasExisting, setLinkHasExisting] = useState(false);
     const [linkNeedsTextInput, setLinkNeedsTextInput] = useState(false);
 
+    // Media Zoom Lightbox state (Markdown images + live Mermaid diagrams)
+    const [lightboxMedia, setLightboxMedia] = useState<LightboxMediaPayload | null>(null);
+
+    useEffect(() => {
+      const onOpenLightbox = (event: Event) => {
+        const detail = (event as CustomEvent<LightboxMediaPayload>).detail;
+        if (detail && (detail.kind === 'image' || detail.kind === 'svg')) {
+          setLightboxMedia(detail);
+        }
+      };
+      window.addEventListener('mojian:open-lightbox', onOpenLightbox);
+      return () => window.removeEventListener('mojian:open-lightbox', onOpenLightbox);
+    }, []);
+
     const [ctxMenu, setCtxMenu] = useState<{
       open: boolean;
       x: number;
@@ -550,6 +566,21 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
               return true;
             }
           }
+
+          // Left-click any document image to open zoomable Lightbox viewer
+          if (!event.ctrlKey && !event.metaKey && event.button === 0) {
+            const targetEl = event.target as HTMLElement | null;
+            const imgEl = targetEl?.closest('img') as HTMLImageElement | null;
+            if (imgEl && imgEl.src && !imgEl.closest('[contenteditable="false"]')) {
+              event.preventDefault();
+              setLightboxMedia({
+                kind: 'image',
+                src: imgEl.currentSrc || imgEl.src,
+                alt: imgEl.alt || '图片预览',
+              });
+              return true;
+            }
+          }
           return false;
         },
         handlePaste: (_view, event) => {
@@ -666,6 +697,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         lastDocIdRef.current = docId;
         lastEmittedMarkdownRef.current = markdown;
         setActiveLink(null);
+        setLightboxMedia(null);
         if (editor.isDestroyed) return;
         // Recreate a fresh ProseMirror EditorState so undo/redo history never leaks across documents
         const container = document.createElement('div');
@@ -2347,6 +2379,8 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           }}
           onClose={() => setTotpModalOpen(false)}
         />
+
+        <MediaLightbox media={lightboxMedia} onClose={() => setLightboxMedia(null)} />
       </div>
     );
   }

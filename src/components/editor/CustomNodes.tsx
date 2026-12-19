@@ -15,6 +15,7 @@ import {
 } from '../../utils/diagramCanvasModel';
 import { sanitizeSvgHtml } from '../../utils/sanitizeHtml';
 import { loadMermaid, renderMermaidSvgSafe } from '../../utils/mermaidRender';
+import type { LightboxMediaPayload } from '../../utils/lightboxUtils';
 
 export { loadMermaid };
 
@@ -199,6 +200,9 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
     }
 
     const render = async () => {
+      // Clear stale SVG before async re-render so edits are always reflected on next click
+      setSvg('');
+      setError('');
       const id = `mojian-live-mermaid-${++inlineMermaidSeq}`;
       try {
         const renderedSvg = await renderMermaidSvgSafe({
@@ -225,7 +229,8 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
     };
   }, [code, isDark]);
 
-  const handleOpenGraphicalEditor = () => {
+  const handleOpenGraphicalEditor = (e?: React.MouseEvent) => {
+    e?.stopPropagation();
     const detail: MermaidEditEventDetail = {
       code,
       onSave: (nextCode: string) => {
@@ -249,6 +254,17 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
     window.dispatchEvent(new CustomEvent('mojian:edit-diagram', { detail }));
   };
 
+  const handleOpenDiagramLightbox = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!svg || error) return;
+    const detail: LightboxMediaPayload = {
+      kind: 'svg',
+      svgHtml: svg,
+      title: '交互图表预览',
+    };
+    window.dispatchEvent(new CustomEvent('mojian:open-lightbox', { detail }));
+  };
+
   return (
     <NodeViewWrapper
       className="my-5 rounded-xl overflow-hidden group"
@@ -265,7 +281,7 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
       >
         <span className="inline-flex items-center gap-1.5 font-medium">
           <GitBranch className="w-3.5 h-3.5" style={{ color: 'var(--md-accent)' }} />
-          交互图表（点击可图形化编辑）
+          交互图表（点击图表可放大缩放）
         </span>
         <div className="flex items-center gap-1.5">
           <button
@@ -283,7 +299,10 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={deleteNode}
+            onClick={(e) => {
+              e.stopPropagation();
+              deleteNode();
+            }}
             aria-label="删除图表"
             className="p-1 rounded hover:text-red-500 cursor-pointer"
             style={{ color: 'var(--md-muted)' }}
@@ -294,9 +313,9 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
       </div>
 
       <div
-        onDoubleClick={handleOpenGraphicalEditor}
-        className="p-5 overflow-x-auto text-center cursor-pointer"
-        title="双击进入图形化图表编辑器"
+        onClick={handleOpenDiagramLightbox}
+        className={`p-5 overflow-x-auto text-center${svg && !error ? ' cursor-zoom-in' : ''}`}
+        title={svg && !error ? '点击放大查看与缩放图表' : undefined}
       >
         {error ? (
           <div className="text-left space-y-2">
