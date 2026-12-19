@@ -526,9 +526,29 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         },
         handleDOMEvents: {
           click: (_view, event) => {
-            const anchor = (event.target as HTMLElement | null)?.closest('a[href]');
+            const targetEl = event.target as HTMLElement | null;
+            const anchor = targetEl?.closest('a[href]');
             if (anchor) {
               event.preventDefault();
+            }
+            // Handle image lightbox in DOM click before ProseMirror's atom NodeSelection short-circuits handleClick
+            if (!event.ctrlKey && !event.metaKey && event.button === 0) {
+              const imgEl = targetEl?.closest('img') as HTMLImageElement | null;
+              const imgSrc = imgEl ? imgEl.currentSrc || imgEl.getAttribute('src') || imgEl.src : '';
+              if (
+                imgEl &&
+                imgSrc &&
+                (imgEl.classList.contains('md-editor-image') ||
+                  !imgEl.closest('[contenteditable="false"]'))
+              ) {
+                event.preventDefault();
+                setLightboxMedia({
+                  kind: 'image',
+                  src: imgSrc,
+                  alt: imgEl.alt || '图片预览',
+                });
+                return true;
+              }
             }
             return false;
           },
@@ -563,21 +583,6 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
               event.preventDefault();
               event.stopPropagation();
               void handleOpenLinkRef.current(normalized);
-              return true;
-            }
-          }
-
-          // Left-click any document image to open zoomable Lightbox viewer
-          if (!event.ctrlKey && !event.metaKey && event.button === 0) {
-            const targetEl = event.target as HTMLElement | null;
-            const imgEl = targetEl?.closest('img') as HTMLImageElement | null;
-            if (imgEl && imgEl.src && !imgEl.closest('[contenteditable="false"]')) {
-              event.preventDefault();
-              setLightboxMedia({
-                kind: 'image',
-                src: imgEl.currentSrc || imgEl.src,
-                alt: imgEl.alt || '图片预览',
-              });
               return true;
             }
           }
