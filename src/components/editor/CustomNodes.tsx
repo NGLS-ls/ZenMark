@@ -14,15 +14,9 @@ import {
   renderCanvasToSvg,
 } from '../../utils/diagramCanvasModel';
 import { sanitizeSvgHtml } from '../../utils/sanitizeHtml';
+import { loadMermaid, renderMermaidSvgSafe } from '../../utils/mermaidRender';
 
-let mermaidModulePromise: Promise<typeof import('mermaid')> | null = null;
-let mermaidRenderQueue: Promise<void> = Promise.resolve();
-export function loadMermaid() {
-  if (!mermaidModulePromise) {
-    mermaidModulePromise = import('mermaid');
-  }
-  return mermaidModulePromise;
-}
+export { loadMermaid };
 
 // Shared single MutationObserver for dark-mode changes across all diagrams
 const darkListeners = new Set<(isDark: boolean) => void>();
@@ -205,32 +199,24 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
     }
 
     const render = async () => {
-      // Serialize mermaid.initialize + mermaid.render across concurrent diagrams
-      const task = mermaidRenderQueue.then(async () => {
-        if (cancelled) return;
-        try {
-          const { default: mermaid } = await loadMermaid();
-          if (cancelled) return;
-          mermaid.initialize({
-            startOnLoad: false,
-            theme: isDark ? 'dark' : 'neutral',
-            securityLevel: 'strict',
-            fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
-          });
-          const id = `mojian-live-mermaid-${++inlineMermaidSeq}`;
-          const result = await mermaid.render(id, code.trim());
-          if (!cancelled) {
-            setSvg(sanitizeSvgHtml(result.svg));
-            setError('');
-          }
-        } catch (err) {
-          if (!cancelled) {
-            setError(err instanceof Error ? err.message : '图表渲染失败');
-          }
+      const id = `mojian-live-mermaid-${++inlineMermaidSeq}`;
+      try {
+        const renderedSvg = await renderMermaidSvgSafe({
+          id,
+          code,
+          isDark,
+          sanitize: true,
+        });
+        if (!cancelled) {
+          setSvg(renderedSvg);
+          setError('');
         }
-      });
-      mermaidRenderQueue = task.catch(() => {});
-      await task;
+      } catch (err) {
+        if (!cancelled) {
+          setSvg('');
+          setError(err instanceof Error ? err.message : '图表渲染失败');
+        }
+      }
     };
 
     void render();
@@ -313,7 +299,14 @@ const MermaidNodeView: React.FC<NodeViewProps> = ({
         title="双击进入图形化图表编辑器"
       >
         {error ? (
-          <div className="text-xs font-mono text-red-500 text-left whitespace-pre-wrap">{error}</div>
+          <div className="text-left space-y-2">
+            <div className="text-xs font-medium text-red-500">
+              图表语法无法解析（已安全隔离，不影响其他文档）
+            </div>
+            <div className="text-[11px] font-mono text-red-500/85 whitespace-pre-wrap break-all">
+              {error}
+            </div>
+          </div>
         ) : svg ? (
           <div
             className="inline-block max-w-full [&>svg]:max-w-full [&>svg]:h-auto"

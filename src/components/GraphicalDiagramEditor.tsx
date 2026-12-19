@@ -45,7 +45,7 @@ import {
 } from '../utils/diagramCanvasModel';
 import { sanitizeSvgHtml } from '../utils/sanitizeHtml';
 import { triggerFileDownload } from '../utils/formatUtils';
-import { loadMermaid } from './editor/CustomNodes';
+import { renderMermaidSvgSafe } from '../utils/mermaidRender';
 
 interface GraphicalDiagramEditorProps {
   open: boolean;
@@ -412,22 +412,20 @@ export const GraphicalDiagramEditor: React.FC<GraphicalDiagramEditorProps> = ({
 
     const timer = window.setTimeout(async () => {
       try {
-        const { default: mermaid } = await loadMermaid();
-        if (cancelled) return;
-        mermaid.initialize({
-          startOnLoad: false,
-          theme: colorMode === 'dark' ? 'dark' : 'neutral',
-          securityLevel: 'strict',
-          fontFamily: "'Plus Jakarta Sans', 'Noto Sans SC', sans-serif",
-        });
         const id = `mojian-graph-preview-${++graphPreviewSeq}`;
-        const { svg } = await mermaid.render(id, generatedMermaidCode.trim());
+        const svg = await renderMermaidSvgSafe({
+          id,
+          code: generatedMermaidCode,
+          isDark: colorMode === 'dark',
+          sanitize: false,
+        });
         if (!cancelled) {
           setPreviewSvg(svg);
           setPreviewError('');
         }
       } catch (err) {
         if (!cancelled) {
+          setPreviewSvg('');
           setPreviewError(err instanceof Error ? err.message : '图表渲染失败');
         }
       }

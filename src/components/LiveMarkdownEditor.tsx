@@ -82,6 +82,10 @@ import type { PluginCommandContext, PluginSlashCommand } from '../plugins/plugin
 import { editorJsonToMarkdown, markdownToEditorHtml } from '../utils/markdownCodec';
 import { formatLocalDateTime } from '../utils/contextMenuUtils';
 import {
+  computeEditorScrollState,
+  type EditorScrollJumpState,
+} from '../utils/editorScrollUtils';
+import {
   extractUrlAtOffset,
   isValidImageSrc,
   normalizeDocumentLink,
@@ -198,10 +202,58 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
     ref
   ) {
     const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+    const proseContainerRef = useRef<HTMLDivElement | null>(null);
     const lastEmittedMarkdownRef = useRef<string>(markdown);
     const lastDocIdRef = useRef<string>(docId);
     const onChangeMarkdownRef = useRef(onChangeMarkdown);
     onChangeMarkdownRef.current = onChangeMarkdown;
+
+    const [scrollJump, setScrollJump] = useState<EditorScrollJumpState>({
+      visible: false,
+      direction: 'bottom',
+    });
+
+    const updateScrollJumpState = useCallback(() => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const next = computeEditorScrollState(el.scrollTop, el.scrollHeight, el.clientHeight);
+      setScrollJump((prev) =>
+        prev.visible === next.visible && prev.direction === next.direction ? prev : next
+      );
+    }, []);
+
+    useEffect(() => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+
+      const onScroll = () => updateScrollJumpState();
+      el.addEventListener('scroll', onScroll, { passive: true });
+      window.addEventListener('resize', onScroll, { passive: true });
+
+      let ro: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== 'undefined') {
+        ro = new ResizeObserver(() => updateScrollJumpState());
+        ro.observe(el);
+        if (proseContainerRef.current) {
+          ro.observe(proseContainerRef.current);
+        }
+      }
+
+      const raf = window.requestAnimationFrame(updateScrollJumpState);
+      return () => {
+        window.cancelAnimationFrame(raf);
+        el.removeEventListener('scroll', onScroll);
+        window.removeEventListener('resize', onScroll);
+        ro?.disconnect();
+      };
+    }, [updateScrollJumpState]);
+
+    const handleScrollJumpClick = useCallback(() => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const targetTop = scrollJump.direction === 'top' ? 0 : el.scrollHeight;
+      el.scrollTo({ top: targetTop, behavior: 'smooth' });
+    }, [scrollJump.direction]);
 
     // Slash Command Palette state
     const [slashOpen, setSlashOpen] = useState(false);
@@ -575,6 +627,10 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           plugins: editor.state.plugins,
         });
         editor.view.updateState(freshState);
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = 0;
+        }
+        window.requestAnimationFrame(updateScrollJumpState);
         emitFormatState(editor);
       } else if (externalTextChanged) {
         if (serializeTimerRef.current) {
@@ -595,7 +651,7 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
         }
         emitFormatState(editor);
       }
-    }, [docId, markdown, editor, emitFormatState, flushPendingMarkdown]);
+    }, [docId, markdown, editor, emitFormatState, flushPendingMarkdown, updateScrollJumpState]);
 
     const removeTrailingSlashTrigger = useCallback(() => {
       if (!editor || !slashTriggeredByKeyRef.current) return;
@@ -2119,15 +2175,10 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
           ref={scrollContainerRef}
           data-testid="live-markdown-editor-canvas"
           onContextMenu={handleEditorContextMenu}
-          onClick={(e) => {
-            if (e.target === scrollContainerRef.current) {
-              editor?.commands.focus('end');
-            }
-          }}
-          className="relative flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 pb-24 md:pb-16 cursor-text"
+          className="relative flex-1 overflow-y-auto px-5 py-7 sm:px-10 sm:py-10 pb-24 md:pb-16"
           style={{ backgroundColor: 'var(--md-bg)' }}
         >
-          <div className="md-preview-prose">
+          <div ref={proseContainerRef} className="md-preview-prose cursor-text">
             <EditorContent editor={editor} />
           </div>
           <TableHandlesOverlay
@@ -2136,6 +2187,29 @@ export const LiveMarkdownEditor = forwardRef<LiveEditorHandle, LiveMarkdownEdito
             onNotify={onNotify}
           />
         </div>
+
+        {/* Floating Scroll Jump Arrow: Jump to Bottom -> flips to Jump to Top when at bottom */}
+        {scrollJump.visible && (
+          <button
+            type="button"
+            data-testid="editor-scroll-jump-btn"
+            onClick={handleScrollJumpClick}
+            aria-label={scrollJump.direction === 'top' ? '移动到文档最上方' : '移动到文档最下方'}
+            title={scrollJump.direction === 'top' ? '移动到最上方' : '移动到最下方'}
+            className="no-print absolute right-4 bottom-20 md:right-6 md:bottom-6 z-20 w-9 h-9 rounded-full flex items-center justify-center shadow-md transition-all duration-150 cursor-pointer hover:scale-105 active:scale-95"
+            style={{
+              backgroundColor: 'var(--md-surface)',
+              border: '1px solid var(--md-border)',
+              color: 'var(--md-text)',
+            }}
+          >
+            {scrollJump.direction === 'top' ? (
+              <ArrowUp className="w-4 h-4" />
+            ) : (
+              <ArrowDown className="w-4 h-4" />
+            )}
+          </button>
+        )}
 
         <ContextMenu
           open={ctxMenu.open}

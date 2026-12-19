@@ -26,7 +26,7 @@ body,
   background-color: var(--md-bg);
   color: var(--md-text);
   font-family: 'Plus Jakarta Sans', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
-  overflow-x: hidden;
+  overflow: hidden;
 }
 
 .dark {
@@ -472,6 +472,12 @@ body,
 }
 
 @media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+  }
   .no-print {
     display: none !important;
   }
